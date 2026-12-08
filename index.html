@@ -1,10 +1,11 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Veyron</title>
     <link rel="icon" type="image/png" href="./assets/veyron_favicon.png" sizes="256x256">
+
     <style>
         html, body {
             margin: 0;
@@ -13,14 +14,21 @@
             height: 100%;
             overflow: hidden;
             background: #05070d;
-            font-family: Arial, sans-serif;
         }
+
+        body {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
         canvas {
             display: block;
-            width: 100% !important;
-            height: 100% !important;
+            width: 100%;
+            height: 100%;
             outline: none;
         }
+
         #loading {
             position: fixed;
             inset: 0;
@@ -29,83 +37,35 @@
             justify-content: center;
             background: #05070d;
             color: white;
+            font-family: Arial, sans-serif;
             font-size: 24px;
             z-index: 9999;
         }
     </style>
 </head>
+
 <body>
     <div id="loading">Loading Veyron...</div>
 
-    <script>
-        // Local account server by default. Change this to the public HTTPS
-        // account-server URL before publishing the browser build.
-        window.VEYRON_ACCOUNT_URL =
-            localStorage.getItem("veyron-account-url") ||
-            "https://veyron-account-server.onrender.com";
-
-        (() => {
-            const tracks = {
-                loading: "./assets/music/loading.mp3",
-                menu: "./assets/music/menu.mp3",
-                dropper: "./assets/music/dropper.mp3"
-            };
-            const audio = new Audio();
-            audio.loop = true;
-            audio.preload = "auto";
-            audio.volume = 0.35;
-
-            let currentTrack = "";
-            let sfxVolume = Number(localStorage.getItem("veyron-sfx-volume") || "0.5");
-            window.veyronSfxVolume = sfxVolume;
-
-            async function selectTrack(name) {
-                if (!tracks[name]) return;
-                if (currentTrack !== name) {
-                    currentTrack = name;
-                    audio.src = tracks[name];
-                    audio.load();
-                }
-                try {
-                    await audio.play();
-                } catch (_) {
-                    // Browsers may wait for the first user interaction before playing audio.
-                }
-            }
-
-            function changeMusicVolume(delta) {
-                audio.volume = Math.max(0, Math.min(1, audio.volume + delta));
-            }
-
-            function changeSfxVolume(delta) {
-                sfxVolume = Math.max(0, Math.min(1, sfxVolume + delta));
-                window.veyronSfxVolume = sfxVolume;
-                localStorage.setItem("veyron-sfx-volume", String(sfxVolume));
-            }
-
-            window.addEventListener("veyron:loading", () => selectTrack("loading"));
-            window.addEventListener("veyron:menu", () => selectTrack("menu"));
-            window.addEventListener("veyron:dropper", () => selectTrack("dropper"));
-            window.addEventListener("veyron:music-volume-down", () => changeMusicVolume(-0.05));
-            window.addEventListener("veyron:music-volume-up", () => changeMusicVolume(0.05));
-            window.addEventListener("veyron:sfx-volume-down", () => changeSfxVolume(-0.05));
-            window.addEventListener("veyron:sfx-volume-up", () => changeSfxVolume(0.05));
-
-            // Unlock browser audio on the first user gesture if autoplay was blocked.
-            window.addEventListener("pointerdown", () => selectTrack(currentTrack || "loading"), { once: true });
-            selectTrack("loading");
-        })();
-    </script>
-
     <script type="module">
         import init from "./pkg/veyron_engine.js";
+
         try {
             await init();
-            document.getElementById("loading")?.remove();
+
+            const loading = document.getElementById("loading");
+            if (loading) {
+                loading.remove();
+            }
         } catch (error) {
             console.error(error);
+
             const loading = document.getElementById("loading");
-            if (loading) loading.textContent = "Veyron failed to start. Check the browser console.";
+
+            if (loading) {
+                loading.textContent =
+                    "Veyron failed to start. Check the browser console.";
+            }
         }
     </script>
 </body>
