@@ -39,6 +39,7 @@ const DATABASE_FILE: &str = "veyron_accounts.db";
 const GITHUB_REPOSITORY: &str = "smgidk/Veyron";
 const GITHUB_BRANCH: &str = "main";
 const GITHUB_ACCOUNTS_PATH: &str = "ACCOUNTS.md";
+const GITHUB_BACKUP_FILE: &str = "accounts.json";
 
 #[derive(Clone)]
 struct AppState {
@@ -62,6 +63,19 @@ struct AccountResponse {
     email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupAccount {
+    id: i64,
+    username: String,
+    email: String,
+    password_hash: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BackupDocument {
+    users: Vec<BackupAccount>,
 }
 
 #[tokio::main]
@@ -112,6 +126,12 @@ async fn main() {
         [],
     ) {
         eprintln!("Failed to protect email addresses:");
+        eprintln!("{}", error);
+        return;
+    }
+
+    if let Err(error) = restore_accounts_backup(&connection) {
+        eprintln!("Failed to restore account backup:");
         eprintln!("{}", error);
         return;
     }
@@ -342,6 +362,7 @@ async fn register(
 
     println!("New account registered: {} (#{})", username, user_id);
     update_github_user_document(user_id, &username);
+    update_accounts_backup(&state.database);
 
     response(
         StatusCode::OK,
@@ -540,6 +561,184 @@ fn update_github_user_document(user_id: i64, username: &str) {
     }
 }
 
+fn backup_configuration() -> Option<(String, String)> {
+    let token = std::env::var("VEYRON_GITHUB_TOKEN").ok()?.trim().to_string();
+    let repository = std::env::var("VEYRON_ACCOUNTS_BACKUP_REPO").ok()?.trim().to_string();
+
+    if token.is_empty() || repository.is_empty() {
+        return None;
+    }
+
+    Some((token, repository))
+}
+
+fn restore_accounts_backup(connection: &Connection) -> Result<(), String> {
+    let Some((token, repository)) = backup_configuration() else {
+        println!("Account backup: disabled (set VEYRON_ACCOUNTS_BACKUP_REPO to enable).");
+        return Ok(());
+    };
+
+    println!("Restoring account backup from {}/{}", repository, GITHUB_BACKUP_FILE);
+
+    let (content, _) = read_github_backup(&token, &repository)?;
+
+    match content {
+        Some(content) => {
+            let document: BackupDocument = serde_json::from_str(&content)
+                .map_err(|error| format!("Could not read account backup: {}", error))?;
+
+            let existing: i64 = connection
+                .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+
+            if existing == 0 {
+                for account in document.users {
+                    connection
+                        .execute(
+                            "INSERT INTO accounts (id, username, email, password_hash) VALUES (?1, ?2, ?3, ?4)",
+                            params![account.id, account.username, account.email, account.password_hash],
+                        )
+                        .map_err(|error| {
+                            format!("Could not restore account #{}: {}", account.id, error)
+                        })?;
+                }
+
+                println!("Account backup restored.");
+            } else {
+                println!("Local accounts found; keeping them.");
+            }
+        }
+        None => {
+            println!("Account backup is missing; creating it.");
+            save_accounts_backup(connection)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn read_github_backup(
+    token: &str,
+    repository: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    let url = format!(
+        "https://api.github.com/repos/{}/contents/{}?ref={}",
+        repository, GITHUB_BACKUP_FILE, GITHUB_BRANCH
+    );
+    let (status, body) = curl_github(token, "GET", &url, None)?;
+
+    if status == 404 {
+        return Ok((None, None));
+    }
+
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub returned {}: {}", status, body));
+    }
+
+    let body: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|error| error.to_string())?;
+
+    let encoded = body
+        .get("content")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .replace('\n', "");
+
+    let decoded = STANDARD
+        .decode(encoded)
+        .map_err(|error| error.to_string())?;
+    let content = String::from_utf8(decoded).map_err(|error| error.to_string())?;
+    let sha = body
+        .get("sha")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+
+    Ok((Some(content), sha))
+}
+
+fn collect_accounts(connection: &Connection) -> Result<Vec<BackupAccount>, String> {
+    let mut statement = connection
+        .prepare("SELECT id, username, email, password_hash FROM accounts ORDER BY id")
+        .map_err(|error| error.to_string())?;
+
+    let rows = statement
+        .query_map([], |row| {
+            Ok(BackupAccount {
+                id: row.get(0)?,
+                username: row.get(1)?,
+                email: row.get(2)?,
+                password_hash: row.get(3)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+
+    let mut accounts = Vec::new();
+
+    for row in rows {
+        accounts.push(row.map_err(|error| error.to_string())?);
+    }
+
+    Ok(accounts)
+}
+
+fn save_accounts_backup(connection: &Connection) -> Result<(), String> {
+    let users = collect_accounts(connection)?;
+    upload_accounts(users)
+}
+
+fn update_accounts_backup(database: &Mutex<Connection>) {
+    let users = match database.lock() {
+        Ok(database) => match collect_accounts(&database) {
+            Ok(users) => users,
+            Err(error) => {
+                eprintln!("Could not read accounts for backup: {}", error);
+                return;
+            }
+        },
+        Err(_) => {
+            eprintln!("Could not read accounts for backup: database lock failed.");
+            return;
+        }
+    };
+
+    if let Err(error) = upload_accounts(users) {
+        eprintln!("Could not update account backup: {}", error);
+    }
+}
+
+fn upload_accounts(users: Vec<BackupAccount>) -> Result<(), String> {
+    let Some((token, repository)) = backup_configuration() else {
+        return Ok(());
+    };
+
+    let (_, sha) = read_github_backup(&token, &repository)?;
+    let document = BackupDocument { users };
+    let content = serde_json::to_string_pretty(&document)
+        .map_err(|error| error.to_string())?;
+    let url = format!(
+        "https://api.github.com/repos/{}/contents/{}",
+        repository, GITHUB_BACKUP_FILE
+    );
+    let mut payload = serde_json::json!({
+        "message": "Update Veyron account backup",
+        "content": STANDARD.encode(content),
+        "branch": GITHUB_BRANCH,
+    });
+
+    if let Some(sha) = sha {
+        payload["sha"] = serde_json::json!(sha);
+    }
+
+    let body = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+    let (status, response) = curl_github(&token, "PUT", &url, Some(&body))?;
+
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub returned {}: {}", status, response));
+    }
+
+    Ok(())
+}
+
 fn read_github_document(token: &str) -> Result<(String, Option<String>), String> {
     let url = format!(
         "https://api.github.com/repos/{}/contents/{}?ref={}",
@@ -620,6 +819,10 @@ fn curl_github(
         "--silent",
         "--show-error",
         "--location",
+        "--retry",
+        "2",
+        "--retry-delay",
+        "1",
         "--request",
         method,
         "--header",

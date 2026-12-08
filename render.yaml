@@ -2,18 +2,16 @@ services:
   - type: web
     name: veyron-account-server
     runtime: docker
-    plan: 0.5c-512mb
+    plan: free
     region: frankfurt
     rootDir: Veyron_Account_Server
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /health
-    disk:
-      name: veyron-account-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: VEYRON_DATABASE_FILE
-        value: /data/veyron_accounts.db
+        value: /app/veyron_accounts.db
+      - key: VEYRON_ACCOUNTS_BACKUP_REPO
+        value: Smgidk/veyron-accounts-data
       - key: VEYRON_GITHUB_TOKEN
         sync: false
