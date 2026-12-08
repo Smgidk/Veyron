@@ -1,0 +1,5 @@
+/target
+/Veyron_Account_Server/target
+/Veyron_Account_Server/veyron_accounts.db
+/Veyron_Account_Server/veyron_accounts.db-shm
+/Veyron_Account_Server/veyron_accounts.db-wal
