@@ -12,6 +12,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 argon2 = "0.5"
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
+hmac = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
 tower-http = { version = "0.6", features = ["cors"] }
 
 [workspace]

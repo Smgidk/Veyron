@@ -10,8 +10,14 @@ services:
     healthCheckPath: /health
     envVars:
       - key: VEYRON_DATABASE_FILE
-        value: /app/veyron_accounts.db
+        value: /app/veyron_accounts_live.db
       - key: VEYRON_ACCOUNTS_BACKUP_REPO
         value: Smgidk/veyron-accounts-data
       - key: VEYRON_GITHUB_TOKEN
+        sync: false
+      - key: VEYRON_SESSION_SECRET
+        sync: false
+      - key: VEYRON_ALLOWED_ORIGINS
+        value: https://smgidk.github.io,http://127.0.0.1:8123,http://localhost:8123
+      - key: VEYRON_ADMIN_TOKEN
         sync: false

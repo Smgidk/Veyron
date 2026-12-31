@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Privacy Policy – Veyron</title>
+    <link rel="icon" type="image/png" href="./assets/veyron_favicon.png" sizes="256x256">
+    <style>
+        :root { color-scheme: dark; }
+        * { box-sizing: border-box; }
+        html { scroll-behavior: smooth; }
+        body {
+            margin: 0;
+            background: #05070d;
+            color: #d7dced;
+            font-family: Arial, Helvetica, sans-serif;
+            line-height: 1.65;
+        }
+        a { color: #f56413; }
+        a:hover { color: #ff8a45; }
+        .wrap {
+            max-width: 840px;
+            margin: 0 auto;
+            padding: 32px 20px 64px;
+        }
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            flex-wrap: wrap;
+            margin-bottom: 28px;
+        }
+        .brand {
+            color: #ffffff;
+            font-size: 28px;
+            font-weight: 800;
+            letter-spacing: 3px;
+            text-decoration: none;
+        }
+        .back {
+            font-size: 14px;
+            text-decoration: none;
+        }
+        .card {
+            background: #101320;
+            border: 1px solid #232840;
+            border-radius: 16px;
+            padding: 32px;
+        }
+        h1 {
+            margin: 0 0 6px;
+            color: #ffffff;
+            font-size: 36px;
+            line-height: 1.2;
+        }
+        .updated {
+            margin: 0 0 30px;
+            color: #8b95b5;
+            font-size: 14px;
+        }
+        h2 {
+            margin: 32px 0 8px;
+            color: #ffffff;
+            font-size: 20px;
+        }
+        p, li { color: #c4cbe0; font-size: 15px; }
+        ul { padding-left: 22px; }
+        li { margin-bottom: 6px; }
+        footer {
+            display: flex;
+            gap: 18px;
+            flex-wrap: wrap;
+            margin-top: 24px;
+            color: #8b95b5;
+            font-size: 13px;
+        }
+        footer a { text-decoration: none; }
+        @media (max-width: 560px) {
+            .card { padding: 22px; }
+            h1 { font-size: 28px; }
+            h2 { font-size: 18px; }
+        }
+    </style>
+</head>
+<body>
+<div class="wrap">
+    <header>
+        <a class="brand" href="./">VEYRON</a>
+        <a class="back" href="./">← Back to the game</a>
+    </header>
+
+    <main class="card">
+        <h1>Privacy Policy</h1>
+        <p class="updated">Last updated: 20 December 2026</p>
+
+        <h2>1. Who is responsible</h2>
+        <p>
+            Veyron is operated as a private hobby project. For anything related to your
+            personal data, contact:
+            <a href="mailto:ecivtm@gmail.com">ecivtm@gmail.com</a>.
+        </p>
+
+        <h2>2. What we collect</h2>
+        <ul>
+            <li>
+                <strong>Account data:</strong> your username, e-mail address, a hash of your
+                password (never the password itself), and a numeric user ID. We also store
+                which version of the terms you accepted, when you accepted them, and when you
+                confirmed that you are at least 16 years old.
+            </li>
+            <li>
+                <strong>Game data:</strong> your username, user ID and in-game state while you
+                play. Chat messages are relayed live to other players in the same session; the
+                game server does not save a chat history or log chat message text. Operational
+                logs may record join/leave events, account IDs, usernames, IP addresses and
+                connection errors.
+            </li>
+            <li>
+                <strong>Technical data:</strong> our hosting providers may automatically process
+                IP addresses and request information in server logs to deliver and secure the
+                service.
+            </li>
+            <li>
+                <strong>Local settings:</strong> volume settings and an optional account-server
+                address are stored in your browser's localStorage. This stays on your device and
+                is not sent to us.
+            </li>
+        </ul>
+        <p>We do not use advertising cookies, tracking pixels or analytics tools.</p>
+
+        <h2>3. Why we use your data</h2>
+        <ul>
+            <li>to create and manage your account and let you log in (performance of a contract);</li>
+            <li>to run multiplayer games and chat (performance of a contract);</li>
+            <li>to protect the service, prevent abuse and fix errors (legitimate interest);</li>
+            <li>to comply with legal obligations.</li>
+        </ul>
+        <p>
+            Where the GDPR applies, the legal bases are Article 6(1)(b) (contract) and
+            Article 6(1)(f) (legitimate interest).
+        </p>
+
+        <h2>4. What other people can see</h2>
+        <p>
+            Your numeric user ID and username are published in the public
+            <code>ACCOUNTS.md</code> file in the
+            <a href="https://github.com/Smgidk/Veyron">Smgidk/Veyron</a> GitHub repository, so
+            players can see who has an account. Your e-mail address and password hash are
+            never published there.
+        </p>
+
+        <h2>5. Where your data is stored</h2>
+        <ul>
+            <li>
+                <strong>Render</strong> hosts the account server and its live database while the
+                service is running.
+            </li>
+            <li>
+                <strong>GitHub</strong> stores a private backup of the account database in the
+                repository <code>Smgidk/veyron-accounts-data</code>. This backup contains your
+                username, e-mail address, password hash and terms/age acceptance records.
+            </li>
+            <li>
+                <strong>GitHub Pages</strong> serves the public game and the public
+                <code>ACCOUNTS.md</code> file.
+            </li>
+        </ul>
+        <p>
+            These providers may process data outside the EU/EEA. Where required, they rely on
+            appropriate safeguards such as standard contractual clauses.
+        </p>
+
+        <h2>6. How long we keep data</h2>
+        <p>
+            Account data is kept until you ask us to delete your account. Server logs are kept
+            by the hosting providers according to their own retention periods. When an account
+            is deleted, we remove it from the live database and the private backup, and remove
+            its entry from the public <code>ACCOUNTS.md</code> list.
+        </p>
+
+        <h2>7. Sharing</h2>
+        <p>
+            We do not sell your data and we do not share it for advertising. Data is only
+            processed by the hosting providers named above, or disclosed where required by law.
+        </p>
+
+        <h2>8. Security</h2>
+        <p>
+            Passwords are hashed with Argon2id and are never stored in plain text. After you log
+            in, the account server issues a signed session token that expires after 24 hours and
+            is sent only to the multiplayer game server to prove your account identity. Traffic
+            between your browser and the servers is encrypted with HTTPS/WSS. No online service
+            can guarantee perfect security, but we take reasonable steps to protect your data.
+        </p>
+
+        <h2>9. Your rights</h2>
+        <p>
+            If the GDPR applies to you, you have the right to access, correct, delete or restrict
+            the processing of your personal data, to receive your data in a portable format, to
+            object to processing based on legitimate interest, and to lodge a complaint with a
+            data protection supervisory authority.
+        </p>
+        <p>
+            To exercise these rights, e-mail
+            <a href="mailto:ecivtm@gmail.com">ecivtm@gmail.com</a>. We may ask you to write from
+            the e-mail address registered to the account so we can verify that it is yours.
+        </p>
+
+        <h2>10. Children</h2>
+        <p>
+            Veyron is not intended for children under 16. If we learn that an account belongs to
+            a child under 16, we will delete it.
+        </p>
+
+        <h2>11. Changes to this policy</h2>
+        <p>
+            We may update this policy from time to time. The current version will always be
+            posted on this page with a new date.
+        </p>
+
+        <h2>12. Contact</h2>
+        <p>
+            Privacy questions and deletion requests:
+            <a href="mailto:ecivtm@gmail.com">ecivtm@gmail.com</a>.
+        </p>
+    </main>
+
+    <footer>
+        <a href="./terms.html">Terms of Service</a>
+        <a href="./privacy.html">Privacy Policy</a>
+        <a href="mailto:ecivtm@gmail.com">Contact</a>
+        <span>© 2026 Veyron</span>
+    </footer>
+</div>
+</body>
+</html>

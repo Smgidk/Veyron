@@ -1,38 +1,37 @@
+mod session;
+
 use axum::{
-    extract::State,
-    http::{header, Method, StatusCode},
+    extract::{ConnectInfo, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use argon2::{
-    password_hash::{
-        PasswordHash,
-        PasswordHasher,
-        PasswordVerifier,
-        SaltString,
-    },
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-
 use rand_core::OsRng;
-
 use rusqlite::{params, Connection};
-
 use serde::{Deserialize, Serialize};
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-
 use std::{
-    io::Write,
+    collections::{HashMap, VecDeque},
+    env,
     net::SocketAddr,
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-use tokio::net::TcpListener;
-
-use tower_http::cors::{Any, CorsLayer};
+use tokio::{
+    net::TcpListener,
+    sync::Mutex as AsyncMutex,
+    time::sleep,
+};
 
 const SERVER_ADDRESS: &str = "127.0.0.1:3000";
 const DATABASE_FILE: &str = "veyron_accounts.db";
@@ -40,18 +39,109 @@ const GITHUB_REPOSITORY: &str = "smgidk/Veyron";
 const GITHUB_BRANCH: &str = "main";
 const GITHUB_ACCOUNTS_PATH: &str = "ACCOUNTS.md";
 const GITHUB_BACKUP_FILE: &str = "accounts.json";
+const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
+// Must match TERMS_VERSION in the browser client and the legal pages.
+const CURRENT_TERMS_VERSION: &str = "2026-12-20";
+const MIN_PASSWORD_CHARS: usize = 8;
+const MAX_PASSWORD_CHARS: usize = 64;
+const MIN_USERNAME_CHARS: usize = 3;
+const MAX_USERNAME_CHARS: usize = 20;
 
 #[derive(Clone)]
 struct AppState {
     database: Arc<Mutex<Connection>>,
+    sync_lock: Arc<AsyncMutex<()>>,
+    rate_limiter: Arc<Mutex<RateLimiter>>,
+    github: Arc<GitHubConfig>,
+    session_secret: Arc<Vec<u8>>,
+    admin_token: Option<Arc<String>>,
+    public_sync_running: Arc<AtomicBool>,
+    public_sync_dirty: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct GitHubConfig {
+    http: reqwest::Client,
+    token: Option<String>,
+    backup_repo: Option<String>,
+    api_base: String,
+}
+
+impl GitHubConfig {
+    fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn backup_repo(&self) -> Option<&str> {
+        self.backup_repo.as_deref()
+    }
+
+    fn backup_enabled(&self) -> bool {
+        self.token().is_some() && self.backup_repo().is_some()
+    }
+
+    async fn request(
+        &self,
+        token: &str,
+        method: &str,
+        url: &str,
+        body: Option<&str>,
+    ) -> Result<(u16, String), String> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|error| format!("Invalid GitHub HTTP method: {}", error))?;
+
+        let mut request = self
+            .http
+            .request(method, url)
+            .bearer_auth(token)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+
+        if let Some(body) = body {
+            request = request
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string());
+        }
+
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                "GitHub request timed out.".to_string()
+            } else {
+                format!("Could not reach GitHub: {}", error)
+            }
+        })?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| format!("Could not read GitHub response: {}", error))?;
+
+        Ok((status, body))
+    }
 }
 
 #[derive(Debug, Deserialize)]
-struct AccountRequest {
+struct RegisterRequest {
     username: String,
+    email: String,
     password: String,
     #[serde(default)]
-    email: String,
+    accepted_terms: bool,
+    #[serde(default)]
+    age_confirmed: bool,
+    #[serde(default)]
+    terms_version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteAccountRequest {
+    identifier: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,19 +153,79 @@ struct AccountResponse {
     email: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_token: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct BackupAccount {
     id: i64,
     username: String,
     email: String,
     password_hash: String,
+    #[serde(default)]
+    terms_version: String,
+    #[serde(default)]
+    terms_accepted_at: i64,
+    #[serde(default)]
+    age_confirmed: bool,
+    #[serde(default)]
+    age_confirmed_at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BackupDocument {
     users: Vec<BackupAccount>,
+}
+
+#[derive(Debug, Default)]
+struct RemoteFile {
+    content: Option<String>,
+    sha: Option<String>,
+}
+
+#[derive(Default)]
+struct RateLimiter {
+    hits: HashMap<String, VecDeque<Instant>>,
+}
+
+impl RateLimiter {
+    fn allow(&mut self, key: &str, limit: usize, window: Duration) -> bool {
+        let now = Instant::now();
+        let hits = self.hits.entry(key.to_string()).or_default();
+
+        while let Some(oldest) = hits.front() {
+            if now.duration_since(*oldest) >= window {
+                hits.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if hits.len() >= limit {
+            return false;
+        }
+
+        hits.push_back(now);
+
+        if self.hits.len() > 4096 {
+            let longest_window = Duration::from_secs(3600);
+            self.hits.retain(|_, entries| {
+                entries
+                    .back()
+                    .map(|last| now.duration_since(*last) < longest_window)
+                    .unwrap_or(false)
+            });
+        }
+
+        true
+    }
+}
+
+#[derive(Debug)]
+enum InsertAccountError {
+    Duplicate,
+    Database(String),
 }
 
 #[tokio::main]
@@ -85,8 +235,31 @@ async fn main() {
     println!("=================================");
     println!();
 
-    let database_file = std::env::var("VEYRON_DATABASE_FILE")
+    let database_file = env::var("VEYRON_DATABASE_FILE")
         .unwrap_or_else(|_| DATABASE_FILE.to_string());
+
+    let session_secret = match load_session_secret() {
+        Ok(secret) => secret,
+        Err(error) => {
+            eprintln!("{}", error);
+            std::process::exit(1);
+        }
+    };
+
+    let github = Arc::new(match load_github_config() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("{}", error);
+            std::process::exit(1);
+        }
+    });
+
+    if production_like() && !github.backup_enabled() {
+        eprintln!(
+            "VEYRON_GITHUB_TOKEN and VEYRON_ACCOUNTS_BACKUP_REPO must both be set when PORT is set, so accounts survive restarts."
+        );
+        std::process::exit(1);
+    }
 
     println!("Opening account database: {}", database_file);
 
@@ -95,56 +268,63 @@ async fn main() {
         Err(error) => {
             eprintln!("Failed to open database:");
             eprintln!("{}", error);
-            return;
+            std::process::exit(1);
         }
     };
 
-    if let Err(error) = connection.execute(
-        "
-        CREATE TABLE IF NOT EXISTS accounts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL UNIQUE,
-            email TEXT NOT NULL DEFAULT '',
-            password_hash TEXT NOT NULL
-        )
-        ",
-        [],
-    ) {
-        eprintln!("Failed to create accounts table:");
+    if let Err(error) = prepare_database(&connection) {
+        eprintln!("Failed to prepare account database:");
         eprintln!("{}", error);
-        return;
+        std::process::exit(1);
     }
 
-    if let Err(error) = add_column_if_missing(&connection, "email", "TEXT NOT NULL DEFAULT ''") {
-        eprintln!("Failed to update accounts table:");
-        eprintln!("{}", error);
-        return;
-    }
-
-    if let Err(error) = connection.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email) WHERE email <> ''",
-        [],
-    ) {
-        eprintln!("Failed to protect email addresses:");
-        eprintln!("{}", error);
-        return;
-    }
-
-    if let Err(error) = restore_accounts_backup(&connection) {
+    if let Err(error) = restore_accounts_backup(&connection, &github).await {
         eprintln!("Failed to restore account backup:");
         eprintln!("{}", error);
-        return;
+        std::process::exit(1);
     }
 
     println!("Database ready.");
     println!();
 
+    let admin_token = env::var("VEYRON_ADMIN_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(Arc::new);
+
     let state = AppState {
         database: Arc::new(Mutex::new(connection)),
+        sync_lock: Arc::new(AsyncMutex::new(())),
+        rate_limiter: Arc::new(Mutex::new(RateLimiter::default())),
+        github: Arc::clone(&github),
+        session_secret: Arc::new(session_secret),
+        admin_token,
+        public_sync_running: Arc::new(AtomicBool::new(false)),
+        public_sync_dirty: Arc::new(AtomicBool::new(false)),
     };
 
+    {
+        let _startup_guard = state.sync_lock.lock().await;
+        if state.github.backup_enabled() {
+            if let Err(error) = sync_backup(
+                &state.database,
+                &state.github,
+                None,
+                "Reconcile Veyron account backup",
+            )
+            .await
+            {
+                eprintln!("Failed to reconcile account backup on startup: {}", error);
+                std::process::exit(1);
+            }
+        }
+        let _ = sync_public_document_after_change(&state).await;
+    }
+
+    let allowed_origins = load_allowed_origins();
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
 
@@ -152,10 +332,11 @@ async fn main() {
         .route("/health", get(health))
         .route("/register", post(register))
         .route("/login", post(login))
+        .route("/admin/delete-account", post(delete_account))
         .layer(cors)
-        .with_state(state);
+        .with_state(state.clone());
 
-    let server_address = match std::env::var("PORT") {
+    let server_address = match env::var("PORT") {
         Ok(port) if !port.trim().is_empty() => format!("0.0.0.0:{}", port.trim()),
         _ => SERVER_ADDRESS.to_string(),
     };
@@ -165,7 +346,7 @@ async fn main() {
         Err(error) => {
             eprintln!("Invalid server address:");
             eprintln!("{}", error);
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -176,15 +357,28 @@ async fn main() {
     println!("Server: http://{}", server_address);
     println!();
     println!("Endpoints:");
+    println!("  GET  /health");
     println!("  POST /register");
     println!("  POST /login");
+    if state.admin_token.is_some() {
+        println!("  POST /admin/delete-account");
+    }
     println!();
     println!("GitHub user document:");
     println!("  {}/{} on {}", GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH, GITHUB_BRANCH);
-    if std::env::var("VEYRON_GITHUB_TOKEN").is_ok() {
+    if state.github.token().is_some() {
         println!("  Auto-update token: loaded");
     } else {
         println!("  Auto-update token: MISSING - set VEYRON_GITHUB_TOKEN to enable it");
+    }
+    if state.github.backup_enabled() {
+        println!(
+            "  Account backup: enabled ({}/{})",
+            state.github.backup_repo().unwrap_or(""),
+            GITHUB_BACKUP_FILE
+        );
+    } else {
+        println!("  Account backup: disabled (local database only)");
     }
     println!();
     println!("Waiting for Veyron clients...");
@@ -195,288 +389,160 @@ async fn main() {
         Err(error) => {
             eprintln!("Could not start account server:");
             eprintln!("{}", error);
-            return;
+            std::process::exit(1);
         }
     };
 
-    if let Err(error) = axum::serve(listener, app).await {
+    if let Err(error) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
         eprintln!("Server stopped:");
         eprintln!("{}", error);
+        std::process::exit(1);
     }
 }
 
-async fn health() -> &'static str {
-    "ok"
+fn production_like() -> bool {
+    env::var("PORT")
+        .map(|port| !port.trim().is_empty())
+        .unwrap_or(false)
 }
 
-async fn register(
-    State(state): State<AppState>,
-    Json(request): Json<AccountRequest>,
-) -> (StatusCode, Json<AccountResponse>) {
-    let username = request.username.trim().to_string();
-    let email = request.email.trim().to_lowercase();
-    let password = request.password;
-
-    if username.is_empty() {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Username cannot be empty.",
-            None,
-            None,
-            None,
-        );
+fn load_session_secret() -> Result<Vec<u8>, String> {
+    match env::var("VEYRON_SESSION_SECRET") {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.len() < 32 {
+                return Err("VEYRON_SESSION_SECRET must be at least 32 characters.".to_string());
+            }
+            Ok(trimmed.as_bytes().to_vec())
+        }
+        Err(_) => {
+            if production_like() {
+                Err("VEYRON_SESSION_SECRET must be set when PORT is set (at least 32 characters).".to_string())
+            } else {
+                eprintln!("WARNING: VEYRON_SESSION_SECRET is not set; using the local development secret.");
+                Ok(session::DEV_SESSION_SECRET.as_bytes().to_vec())
+            }
+        }
     }
+}
 
-    if email.is_empty() {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Email cannot be empty.",
-            None,
-            None,
-            None,
-        );
-    }
+fn load_github_config() -> Result<GitHubConfig, String> {
+    let token = env::var("VEYRON_GITHUB_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let backup_repo = env::var("VEYRON_ACCOUNTS_BACKUP_REPO")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let api_base = env::var("VEYRON_GITHUB_API_BASE")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_string());
 
-    if !valid_email(&email) {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Enter a valid email address.",
-            None,
-            None,
-            None,
-        );
-    }
+    let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(25))
+        .user_agent("veyron-account-server")
+        .build()
+        .map_err(|error| format!("Could not create GitHub HTTP client: {}", error))?;
 
-    if password.is_empty() {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Password cannot be empty.",
-            None,
-            None,
-            None,
-        );
-    }
+    Ok(GitHubConfig {
+        http,
+        token,
+        backup_repo,
+        api_base,
+    })
+}
 
-    if username.len() < 3 {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Username must be at least 3 characters.",
-            None,
-            None,
-            None,
-        );
-    }
+fn load_allowed_origins() -> Vec<HeaderValue> {
+    let raw = env::var("VEYRON_ALLOWED_ORIGINS").unwrap_or_else(|_| {
+        "https://smgidk.github.io,http://127.0.0.1:8123,http://localhost:8123".to_string()
+    });
 
-    if username.len() > 24 {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Username must be 24 characters or less.",
-            None,
-            None,
-            None,
-        );
-    }
+    raw.split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect()
+}
 
-    if password.len() < 4 {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Password must be at least 4 characters.",
-            None,
-            None,
-            None,
-        );
-    }
-
-    let password_hash = match hash_password(&password) {
-        Ok(hash) => hash,
-        Err(error) => {
-            eprintln!("Password hashing error: {}", error);
-
-            return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                false,
-                "Could not create account.",
-                None,
-                None,
-                None,
+fn prepare_database(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                email TEXT NOT NULL DEFAULT '',
+                password_hash TEXT NOT NULL,
+                terms_version TEXT NOT NULL DEFAULT '',
+                terms_accepted_at INTEGER NOT NULL DEFAULT 0,
+                age_confirmed INTEGER NOT NULL DEFAULT 0,
+                age_confirmed_at INTEGER NOT NULL DEFAULT 0
             );
-        }
-    };
-
-    let user_id = {
-        let database = match state.database.lock() {
-            Ok(database) => database,
-            Err(_) => {
-                return response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    false,
-                    "Database error.",
-                    None,
-                    None,
-                    None,
-                );
-            }
-        };
-
-        let result = database.execute(
-            "INSERT INTO accounts (username, email, password_hash) VALUES (?1, ?2, ?3)",
-            params![username, email, password_hash],
-        );
-
-        match result {
-            Ok(_) => database.last_insert_rowid(),
-            Err(error) => {
-                let error_text = error.to_string();
-
-                if error_text.contains("UNIQUE") {
-                    return response(
-                        StatusCode::CONFLICT,
-                        false,
-                        "Username or email is already taken.",
-                        None,
-                        None,
-                        None,
-                    );
-                }
-
-                eprintln!("Database error: {}", error);
-
-                return response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    false,
-                    "Could not create account.",
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-    };
-
-    println!("New account registered: {} (#{})", username, user_id);
-    update_github_user_document(user_id, &username);
-    update_accounts_backup(&state.database);
-
-    response(
-        StatusCode::OK,
-        true,
-        "Account created successfully.",
-        Some(username),
-        Some(email),
-        Some(user_id),
-    )
-}
-
-async fn login(
-    State(state): State<AppState>,
-    Json(request): Json<AccountRequest>,
-) -> (StatusCode, Json<AccountResponse>) {
-    let username = request.username.trim().to_string();
-    let password = request.password;
-
-    if username.is_empty() || password.is_empty() {
-        return response(
-            StatusCode::BAD_REQUEST,
-            false,
-            "Username and password are required.",
-            None,
-            None,
-            None,
-        );
-    }
-
-    let account: Result<(i64, String, String, String), _> = {
-        let database = match state.database.lock() {
-            Ok(database) => database,
-            Err(_) => {
-                return response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    false,
-                    "Database error.",
-                    None,
-                    None,
-                    None,
-                );
-            }
-        };
-
-        database.query_row(
-            "SELECT id, username, email, password_hash FROM accounts WHERE username = ?1 OR (email <> '' AND email = ?1)",
-            params![username],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ",
         )
-    };
+        .map_err(|error| error.to_string())?;
 
-    let (user_id, username, email, password_hash) = match account {
-        Ok(data) => data,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            return response(
-                StatusCode::UNAUTHORIZED,
-                false,
-                "Invalid username or password.",
-                None,
-                None,
-                None,
-            );
-        }
-        Err(error) => {
-            eprintln!("Database error: {}", error);
+    add_column_if_missing(connection, "email", "TEXT NOT NULL DEFAULT ''")
+        .map_err(|error| error.to_string())?;
+    add_column_if_missing(connection, "terms_version", "TEXT NOT NULL DEFAULT ''")
+        .map_err(|error| error.to_string())?;
+    add_column_if_missing(connection, "terms_accepted_at", "INTEGER NOT NULL DEFAULT 0")
+        .map_err(|error| error.to_string())?;
+    add_column_if_missing(connection, "age_confirmed", "INTEGER NOT NULL DEFAULT 0")
+        .map_err(|error| error.to_string())?;
+    add_column_if_missing(connection, "age_confirmed_at", "INTEGER NOT NULL DEFAULT 0")
+        .map_err(|error| error.to_string())?;
 
-            return response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                false,
-                "Database error.",
-                None,
-                None,
-                None,
-            );
-        }
-    };
+    connection
+        .execute(
+            "UPDATE accounts SET email = lower(trim(email)) WHERE email <> lower(trim(email))",
+            [],
+        )
+        .map_err(|error| format!("Failed to normalize email addresses: {}", error))?;
 
-    match verify_password(&password, &password_hash) {
-        Ok(true) => {
-            println!("Successful login: {} (#{})", username, user_id);
+    connection
+        .execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email ON accounts(email) WHERE email <> ''",
+            [],
+        )
+        .map_err(|error| format!("Failed to protect email addresses: {}", error))?;
 
-            response(
-                StatusCode::OK,
-                true,
-                "Login successful.",
-                Some(username),
-                Some(email),
-                Some(user_id),
+    connection
+        .execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email_nocase ON accounts(email COLLATE NOCASE) WHERE email <> ''",
+            [],
+        )
+        .map_err(|error| format!("Failed to protect email addresses case-insensitively: {}", error))?;
+
+    connection
+        .execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_username_nocase ON accounts(username COLLATE NOCASE)",
+            [],
+        )
+        .map_err(|error| {
+            format!(
+                "Failed to protect usernames (existing accounts may differ only by uppercase/lowercase letters): {}",
+                error
             )
-        }
-        Ok(false) => response(
-            StatusCode::UNAUTHORIZED,
-            false,
-            "Invalid username or password.",
-            None,
-            None,
-            None,
-        ),
-        Err(error) => {
-            eprintln!("Password verification error: {}", error);
+        })?;
 
-            response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                false,
-                "Could not verify password.",
-                None,
-                None,
-                None,
-            )
-        }
-    }
+    Ok(())
 }
 
-fn add_column_if_missing(connection: &Connection, column: &str, definition: &str) -> Result<(), rusqlite::Error> {
+fn add_column_if_missing(
+    connection: &Connection,
+    column: &str,
+    definition: &str,
+) -> Result<(), rusqlite::Error> {
     let exists = {
         let mut statement = connection.prepare("PRAGMA table_info(accounts)")?;
         let rows = statement.query_map([], |row| {
@@ -484,10 +550,8 @@ fn add_column_if_missing(connection: &Connection, column: &str, definition: &str
             Ok(name)
         })?;
 
-        let exists = rows
-            .filter_map(|row| row.ok())
-            .any(|name| name == column);
-        exists
+        let found = rows.filter_map(|row| row.ok()).any(|name| name == column);
+        found
     };
 
     if exists {
@@ -502,17 +566,522 @@ fn add_column_if_missing(connection: &Connection, column: &str, definition: &str
     Ok(())
 }
 
-fn valid_email(email: &str) -> bool {
+async fn health() -> &'static str {
+    "ok"
+}
+
+fn client_ip(headers: &HeaderMap, socket_address: SocketAddr) -> String {
+    if let Some(value) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+    {
+        if let Some(first) = value
+            .split(',')
+            .map(str::trim)
+            .find(|part| !part.is_empty())
+        {
+            return first.chars().take(64).collect();
+        }
+    }
+
+    socket_address.ip().to_string()
+}
+
+fn allow_request(state: &AppState, keys: &[(String, usize, u64)]) -> bool {
+    let mut limiter = match state.rate_limiter.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    for (key, limit, window_seconds) in keys {
+        if !limiter.allow(key, *limit, Duration::from_secs(*window_seconds)) {
+            return false;
+        }
+    }
+
+    true
+}
+
+async fn register(
+    State(state): State<AppState>,
+    ConnectInfo(socket_address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<RegisterRequest>,
+) -> (StatusCode, Json<AccountResponse>) {
+    let ip = client_ip(&headers, socket_address);
+    let allowed = allow_request(
+        &state,
+        &[
+            (format!("register:ip:{}", ip), 10, 600),
+            ("register:global".to_string(), 120, 3600),
+        ],
+    );
+    if !allowed {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many registration attempts. Please wait a few minutes and try again.",
+        );
+    }
+
+    let username = request.username.trim().to_string();
+    let email = request.email.trim().to_lowercase();
+    let password = request.password;
+
+    if let Err(message) = validate_username(&username) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+
+    if email.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "Email cannot be empty.");
+    }
+
+    if let Err(message) = validate_email(&email) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+
+    if let Err(message) = validate_password(&password) {
+        return error_response(StatusCode::BAD_REQUEST, message);
+    }
+
+    if !request.accepted_terms {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Please agree to the Terms of Service and Privacy Policy.",
+        );
+    }
+
+    if !request.age_confirmed {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "You must confirm that you are at least 16 years old.",
+        );
+    }
+
+    if request.terms_version.trim() != CURRENT_TERMS_VERSION {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "The Terms of Service or Privacy Policy changed. Reload the game and try again.",
+        );
+    }
+
+    let password_hash = match hash_password_async(password).await {
+        Ok(hash) => hash,
+        Err(error) => {
+            eprintln!("Password hashing error: {}", error);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not create account.",
+            );
+        }
+    };
+
+    let accepted_at = unix_timestamp();
+    // Serialize database changes with GitHub backup/public-list syncs. This
+    // also keeps a failed registration rollback from racing a new account.
+    let _sync_guard = state.sync_lock.lock().await;
+    let user_id = match insert_new_account(
+        &state.database,
+        &username,
+        &email,
+        &password_hash,
+        CURRENT_TERMS_VERSION,
+        accepted_at,
+        true,
+        accepted_at,
+    ) {
+        Ok(user_id) => user_id,
+        Err(InsertAccountError::Duplicate) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                "Username or email is already taken.",
+            );
+        }
+        Err(InsertAccountError::Database(error)) => {
+            eprintln!("Database error: {}", error);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not create account.",
+            );
+        }
+    };
+
+    if state.github.backup_enabled() {
+        if let Err(error) = sync_backup(
+            &state.database,
+            &state.github,
+            None,
+            "Update Veyron account backup",
+        )
+        .await
+        {
+            eprintln!(
+                "Could not save backup for new account {} (#{}): {}",
+                username, user_id, error
+            );
+            if let Err(rollback_error) = delete_account_by_id(&state.database, user_id) {
+                eprintln!(
+                    "Could not roll back account {} (#{}) after backup failure: {}",
+                    username, user_id, rollback_error
+                );
+            }
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not save your account right now. Nothing was created; please try again.",
+            );
+        }
+    }
+
+    let public_list_updated = sync_public_document_after_change(&state).await;
+
+    let session_token = match session::issue_session_token(&state.session_secret, user_id, &username) {
+        Ok(token) => token,
+        Err(error) => {
+            eprintln!("Could not create session token: {}", error);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Account created, but login could not start. Please log in.",
+            );
+        }
+    };
+
+    println!("New account registered: {} (#{})", username, user_id);
+
+    let message = if public_list_updated {
+        "Account created successfully."
+    } else {
+        "Account created successfully. The public user list is temporarily delayed and will update automatically."
+    };
+
+    response(
+        StatusCode::OK,
+        true,
+        message,
+        Some(username),
+        Some(email),
+        Some(user_id),
+        Some(session_token),
+    )
+}
+
+async fn login(
+    State(state): State<AppState>,
+    ConnectInfo(socket_address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(request): Json<LoginRequest>,
+) -> (StatusCode, Json<AccountResponse>) {
+    let ip = client_ip(&headers, socket_address);
+    let identifier = request.username.trim().to_string();
+    let lookup_key: String = identifier.to_lowercase().chars().take(254).collect();
+    let allowed = allow_request(
+        &state,
+        &[
+            (format!("login:ip:{}", ip), 30, 300),
+            (format!("login:account:{}", lookup_key), 10, 300),
+            ("login:global".to_string(), 600, 300),
+        ],
+    );
+    if !allowed {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Please wait a few minutes and try again.",
+        );
+    }
+
+    let password = request.password;
+
+    if identifier.is_empty() || password.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "Username and password are required.",
+        );
+    }
+
+    if identifier.chars().count() > 254 || password.len() > 256 {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password.",
+        );
+    }
+
+    let account: Result<BackupAccount, rusqlite::Error> = {
+        let database = match state.database.lock() {
+            Ok(database) => database,
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Database error.",
+                );
+            }
+        };
+
+        if identifier.contains('@') {
+            let email = identifier.to_lowercase();
+            database.query_row(
+                "SELECT id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at
+                 FROM accounts
+                 WHERE email <> '' AND email = ?1",
+                params![email],
+                backup_account_from_row,
+            )
+        } else {
+            database.query_row(
+                "SELECT id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at
+                 FROM accounts
+                 WHERE username COLLATE NOCASE = ?1",
+                params![identifier],
+                backup_account_from_row,
+            )
+        }
+    };
+
+    let account = match account {
+        Ok(account) => account,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid username or password.",
+            );
+        }
+        Err(error) => {
+            eprintln!("Database error: {}", error);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database error.",
+            );
+        }
+    };
+
+    match verify_password_async(password, account.password_hash.clone()).await {
+        Ok(true) => {
+            let session_token = match session::issue_session_token(
+                &state.session_secret,
+                account.id,
+                &account.username,
+            ) {
+                Ok(token) => token,
+                Err(error) => {
+                    eprintln!("Could not create session token: {}", error);
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Could not start login session.",
+                    );
+                }
+            };
+
+            println!("Successful login: {} (#{})", account.username, account.id);
+
+            response(
+                StatusCode::OK,
+                true,
+                "Login successful.",
+                Some(account.username),
+                Some(account.email),
+                Some(account.id),
+                Some(session_token),
+            )
+        }
+        Ok(false) => error_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid username or password.",
+        ),
+        Err(error) => {
+            eprintln!("Password verification error: {}", error);
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not verify password.",
+            )
+        }
+    }
+}
+
+async fn delete_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<DeleteAccountRequest>,
+) -> (StatusCode, Json<AccountResponse>) {
+    let Some(expected_token) = state.admin_token.as_ref() else {
+        return error_response(StatusCode::NOT_FOUND, "Not found.");
+    };
+
+    let provided_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+
+    if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
+        return error_response(StatusCode::UNAUTHORIZED, "Unauthorized.");
+    }
+
+    let identifier = request.identifier.trim().to_string();
+    if identifier.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "Account identifier is required.");
+    }
+
+    // Serialize with registrations and public-list syncs so a failed backup
+    // deletion can always restore the account without a username collision.
+    let _sync_guard = state.sync_lock.lock().await;
+
+    let account = match find_account(&state.database, &identifier) {
+        Ok(Some(account)) => account,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "Account not found."),
+        Err(error) => {
+            eprintln!("Database error: {}", error);
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error.");
+        }
+    };
+
+    if let Err(error) = delete_account_by_id(&state.database, account.id) {
+        eprintln!("Could not delete account #{}: {}", account.id, error);
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not delete account.",
+        );
+    }
+
+    if state.github.backup_enabled() {
+        if let Err(error) = sync_backup(
+            &state.database,
+            &state.github,
+            Some(account.id),
+            "Delete Veyron account from backup",
+        )
+        .await
+        {
+            eprintln!(
+                "Could not update backup while deleting account #{}: {}",
+                account.id, error
+            );
+            if let Err(rollback_error) = insert_account_exact(&state.database, &account) {
+                eprintln!(
+                    "CRITICAL: could not restore account #{} after failed backup deletion: {}",
+                    account.id, rollback_error
+                );
+            }
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not update the account backup; the account was not deleted.",
+            );
+        }
+    }
+
+    let public_list_updated = sync_public_document_after_change(&state).await;
+    println!("Deleted account: {} (#{})", account.username, account.id);
+
+    let message = if public_list_updated {
+        "Account deleted."
+    } else {
+        "Account deleted. The public user list is temporarily delayed and will update automatically."
+    };
+
+    response(
+        StatusCode::OK,
+        true,
+        message,
+        Some(account.username),
+        Some(account.email),
+        Some(account.id),
+        None,
+    )
+}
+
+fn unix_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn validate_username(username: &str) -> Result<(), &'static str> {
+    let length = username.chars().count();
+
+    if !(MIN_USERNAME_CHARS..=MAX_USERNAME_CHARS).contains(&length) {
+        return Err("Username must be between 3 and 20 characters.");
+    }
+
+    if !username
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err("Username can only contain letters, numbers, and underscores.");
+    }
+
+    Ok(())
+}
+
+fn validate_email(email: &str) -> Result<(), &'static str> {
+    if email.is_empty() || email.len() > 254 || email.chars().any(|character| character.is_control()) {
+        return Err("Enter a valid email address.");
+    }
+
     let mut parts = email.split('@');
     let local = parts.next().unwrap_or_default();
     let domain = parts.next().unwrap_or_default();
 
-    !local.is_empty()
-        && !domain.is_empty()
-        && parts.next().is_none()
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
+    if parts.next().is_some() || local.is_empty() || domain.is_empty() {
+        return Err("Enter a valid email address.");
+    }
+
+    if local.len() > 64 || local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return Err("Enter a valid email address.");
+    }
+
+    let local_valid = local.chars().all(|character| {
+        character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-' | '+')
+    });
+
+    if !local_valid {
+        return Err("Enter a valid email address.");
+    }
+
+    if domain.len() > 253 || !domain.contains('.') || domain.contains("..") {
+        return Err("Enter a valid email address.");
+    }
+
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return Err("Enter a valid email address.");
+    }
+
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        {
+            return Err("Enter a valid email address.");
+        }
+    }
+
+    let top_level = labels.last().copied().unwrap_or_default();
+    if top_level.len() < 2 || !top_level.chars().all(|character| character.is_ascii_alphabetic()) {
+        return Err("Enter a valid email address.");
+    }
+
+    Ok(())
+}
+
+fn validate_password(password: &str) -> Result<(), &'static str> {
+    let length = password.chars().count();
+
+    if length < MIN_PASSWORD_CHARS {
+        return Err("Password must be at least 8 characters.");
+    }
+
+    if length > MAX_PASSWORD_CHARS {
+        return Err("Password must be 64 characters or less.");
+    }
+
+    Ok(())
+}
+
+async fn hash_password_async(password: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn hash_password(password: &str) -> Result<String, String> {
@@ -524,9 +1093,14 @@ fn hash_password(password: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+async fn verify_password_async(password: String, password_hash: String) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &password_hash))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 fn verify_password(password: &str, password_hash: &str) -> Result<bool, String> {
-    let parsed_hash = PasswordHash::new(password_hash)
-        .map_err(|error| error.to_string())?;
+    let parsed_hash = PasswordHash::new(password_hash).map_err(|error| error.to_string())?;
 
     match Argon2::default().verify_password(password.as_bytes(), &parsed_hash) {
         Ok(()) => Ok(true),
@@ -535,145 +1109,32 @@ fn verify_password(password: &str, password_hash: &str) -> Result<bool, String> 
     }
 }
 
-fn update_github_user_document(user_id: i64, username: &str) {
-    let token = match std::env::var("VEYRON_GITHUB_TOKEN") {
-        Ok(token) if !token.trim().is_empty() => token.trim().to_string(),
-        _ => {
-            println!("GitHub document not updated: VEYRON_GITHUB_TOKEN is not set.");
-            return;
-        }
-    };
-
-    let (mut markdown, sha) = match read_github_document(&token) {
-        Ok(data) => data,
-        Err(error) => {
-            eprintln!("Could not read {}: {}", GITHUB_ACCOUNTS_PATH, error);
-            return;
-        }
-    };
-
-    markdown = add_user_to_document(markdown, user_id, username);
-
-    if let Err(error) = write_github_document(&token, &markdown, &sha, user_id, username) {
-        eprintln!("Could not update {}: {}", GITHUB_ACCOUNTS_PATH, error);
-    } else {
-        println!("Updated {}/{} for {} (#{}).", GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH, username, user_id);
-    }
-}
-
-fn backup_configuration() -> Option<(String, String)> {
-    let token = std::env::var("VEYRON_GITHUB_TOKEN").ok()?.trim().to_string();
-    let repository = std::env::var("VEYRON_ACCOUNTS_BACKUP_REPO").ok()?.trim().to_string();
-
-    if token.is_empty() || repository.is_empty() {
-        return None;
-    }
-
-    Some((token, repository))
-}
-
-fn restore_accounts_backup(connection: &Connection) -> Result<(), String> {
-    let Some((token, repository)) = backup_configuration() else {
-        println!("Account backup: disabled (set VEYRON_ACCOUNTS_BACKUP_REPO to enable).");
-        return Ok(());
-    };
-
-    println!("Restoring account backup from {}/{}", repository, GITHUB_BACKUP_FILE);
-
-    let (content, _) = read_github_backup(&token, &repository)?;
-
-    match content {
-        Some(content) => {
-            let document: BackupDocument = serde_json::from_str(&content)
-                .map_err(|error| format!("Could not read account backup: {}", error))?;
-
-            let existing: i64 = connection
-                .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
-                .map_err(|error| error.to_string())?;
-
-            if existing == 0 {
-                for account in document.users {
-                    connection
-                        .execute(
-                            "INSERT INTO accounts (id, username, email, password_hash) VALUES (?1, ?2, ?3, ?4)",
-                            params![account.id, account.username, account.email, account.password_hash],
-                        )
-                        .map_err(|error| {
-                            format!("Could not restore account #{}: {}", account.id, error)
-                        })?;
-                }
-
-                println!("Account backup restored.");
-            } else {
-                println!("Local accounts found; keeping them.");
-            }
-        }
-        None => {
-            println!("Account backup is missing; creating it.");
-            save_accounts_backup(connection)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn read_github_backup(
-    token: &str,
-    repository: &str,
-) -> Result<(Option<String>, Option<String>), String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/contents/{}?ref={}",
-        repository, GITHUB_BACKUP_FILE, GITHUB_BRANCH
-    );
-    let (status, body) = curl_github(token, "GET", &url, None)?;
-
-    if status == 404 {
-        return Ok((None, None));
-    }
-
-    if !(200..300).contains(&status) {
-        return Err(format!("GitHub returned {}: {}", status, body));
-    }
-
-    let body: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|error| error.to_string())?;
-
-    let encoded = body
-        .get("content")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .replace('\n', "");
-
-    let decoded = STANDARD
-        .decode(encoded)
-        .map_err(|error| error.to_string())?;
-    let content = String::from_utf8(decoded).map_err(|error| error.to_string())?;
-    let sha = body
-        .get("sha")
-        .and_then(|value| value.as_str())
-        .map(|value| value.to_string());
-
-    Ok((Some(content), sha))
+fn backup_account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackupAccount> {
+    Ok(BackupAccount {
+        id: row.get(0)?,
+        username: row.get(1)?,
+        email: row.get(2)?,
+        password_hash: row.get(3)?,
+        terms_version: row.get(4)?,
+        terms_accepted_at: row.get(5)?,
+        age_confirmed: row.get::<_, i64>(6)? != 0,
+        age_confirmed_at: row.get(7)?,
+    })
 }
 
 fn collect_accounts(connection: &Connection) -> Result<Vec<BackupAccount>, String> {
     let mut statement = connection
-        .prepare("SELECT id, username, email, password_hash FROM accounts ORDER BY id")
+        .prepare(
+            "SELECT id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at
+             FROM accounts ORDER BY id",
+        )
         .map_err(|error| error.to_string())?;
 
     let rows = statement
-        .query_map([], |row| {
-            Ok(BackupAccount {
-                id: row.get(0)?,
-                username: row.get(1)?,
-                email: row.get(2)?,
-                password_hash: row.get(3)?,
-            })
-        })
+        .query_map([], backup_account_from_row)
         .map_err(|error| error.to_string())?;
 
     let mut accounts = Vec::new();
-
     for row in rows {
         accounts.push(row.map_err(|error| error.to_string())?);
     }
@@ -681,46 +1142,342 @@ fn collect_accounts(connection: &Connection) -> Result<Vec<BackupAccount>, Strin
     Ok(accounts)
 }
 
-fn save_accounts_backup(connection: &Connection) -> Result<(), String> {
-    let users = collect_accounts(connection)?;
-    upload_accounts(users)
+fn collect_accounts_locked(database: &Mutex<Connection>) -> Result<Vec<BackupAccount>, String> {
+    let connection = database
+        .lock()
+        .map_err(|_| "database lock failed".to_string())?;
+    collect_accounts(&connection)
 }
 
-fn update_accounts_backup(database: &Mutex<Connection>) {
-    let users = match database.lock() {
-        Ok(database) => match collect_accounts(&database) {
-            Ok(users) => users,
-            Err(error) => {
-                eprintln!("Could not read accounts for backup: {}", error);
-                return;
-            }
-        },
-        Err(_) => {
-            eprintln!("Could not read accounts for backup: database lock failed.");
-            return;
-        }
-    };
+#[allow(clippy::too_many_arguments)]
+fn insert_new_account(
+    database: &Mutex<Connection>,
+    username: &str,
+    email: &str,
+    password_hash: &str,
+    terms_version: &str,
+    terms_accepted_at: i64,
+    age_confirmed: bool,
+    age_confirmed_at: i64,
+) -> Result<i64, InsertAccountError> {
+    let connection = database
+        .lock()
+        .map_err(|_| InsertAccountError::Database("database lock failed".to_string()))?;
 
-    if let Err(error) = upload_accounts(users) {
-        eprintln!("Could not update account backup: {}", error);
+    match connection.execute(
+        "INSERT INTO accounts (username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            username,
+            email,
+            password_hash,
+            terms_version,
+            terms_accepted_at,
+            if age_confirmed { 1 } else { 0 },
+            age_confirmed_at
+        ],
+    ) {
+        Ok(_) => Ok(connection.last_insert_rowid()),
+        Err(error) => {
+            let error_text = error.to_string();
+            if error_text.contains("UNIQUE") {
+                Err(InsertAccountError::Duplicate)
+            } else {
+                Err(InsertAccountError::Database(error_text))
+            }
+        }
     }
 }
 
-fn upload_accounts(users: Vec<BackupAccount>) -> Result<(), String> {
-    let Some((token, repository)) = backup_configuration() else {
+fn insert_account_exact(database: &Mutex<Connection>, account: &BackupAccount) -> Result<(), String> {
+    let connection = database
+        .lock()
+        .map_err(|_| "database lock failed".to_string())?;
+
+    connection
+        .execute(
+            "INSERT INTO accounts (id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                account.id,
+                account.username,
+                account.email,
+                account.password_hash,
+                account.terms_version,
+                account.terms_accepted_at,
+                if account.age_confirmed { 1 } else { 0 },
+                account.age_confirmed_at
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+
+    Ok(())
+}
+
+fn delete_account_by_id(database: &Mutex<Connection>, account_id: i64) -> Result<(), String> {
+    let connection = database
+        .lock()
+        .map_err(|_| "database lock failed".to_string())?;
+
+    connection
+        .execute("DELETE FROM accounts WHERE id = ?1", params![account_id])
+        .map_err(|error| error.to_string())?;
+
+    Ok(())
+}
+
+fn find_account(database: &Mutex<Connection>, identifier: &str) -> Result<Option<BackupAccount>, String> {
+    let connection = database
+        .lock()
+        .map_err(|_| "database lock failed".to_string())?;
+
+    let result = if identifier.contains('@') {
+        connection.query_row(
+            "SELECT id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at
+             FROM accounts
+             WHERE email <> '' AND email = ?1",
+            params![identifier.to_lowercase()],
+            backup_account_from_row,
+        )
+    } else {
+        connection.query_row(
+            "SELECT id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at
+             FROM accounts
+             WHERE username COLLATE NOCASE = ?1",
+            params![identifier],
+            backup_account_from_row,
+        )
+    };
+
+    match result {
+        Ok(account) => Ok(Some(account)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn merge_remote_accounts(
+    connection: &Connection,
+    remote_accounts: &[BackupAccount],
+    excluded_id: Option<i64>,
+) -> Result<usize, String> {
+    let mut added = 0;
+
+    for account in remote_accounts {
+        if Some(account.id) == excluded_id {
+            continue;
+        }
+
+        let id_exists: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM accounts WHERE id = ?1",
+                params![account.id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+
+        if id_exists > 0 {
+            continue;
+        }
+
+        let email = account.email.trim().to_lowercase();
+        let conflict: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM accounts
+                 WHERE username COLLATE NOCASE = ?1
+                    OR (email <> '' AND email = ?2)",
+                params![account.username.trim(), email],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+
+        if conflict > 0 {
+            eprintln!(
+                "Skipped backup account #{} ({}) because its username or email conflicts with a local account.",
+                account.id, account.username
+            );
+            continue;
+        }
+
+        connection
+            .execute(
+                "INSERT INTO accounts (id, username, email, password_hash, terms_version, terms_accepted_at, age_confirmed, age_confirmed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    account.id,
+                    account.username.trim(),
+                    email,
+                    account.password_hash,
+                    account.terms_version,
+                    account.terms_accepted_at,
+                    if account.age_confirmed { 1 } else { 0 },
+                    account.age_confirmed_at
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+
+        added += 1;
+    }
+
+    Ok(added)
+}
+
+fn github_authorized(config: &GitHubConfig) -> Option<(&str, &str)> {
+    Some((config.token()?, config.backup_repo()?))
+}
+
+async fn restore_accounts_backup(
+    connection: &Connection,
+    github: &GitHubConfig,
+) -> Result<(), String> {
+    let Some((token, repository)) = github_authorized(github) else {
+        println!("Account backup: disabled (set VEYRON_ACCOUNTS_BACKUP_REPO and VEYRON_GITHUB_TOKEN to enable).");
         return Ok(());
     };
 
-    let (_, sha) = read_github_backup(&token, &repository)?;
-    let document = BackupDocument { users };
+    println!("Restoring account backup from {}/{}", repository, GITHUB_BACKUP_FILE);
+
+    let remote = read_github_file(github, token, repository, GITHUB_BACKUP_FILE).await?;
+
+    match remote.content {
+        Some(content) => {
+            let document: BackupDocument = serde_json::from_str(&content)
+                .map_err(|error| format!("Could not read account backup: {}", error))?;
+
+            let before = collect_accounts(connection)?.len();
+            let added = merge_remote_accounts(connection, &document.users, None)?;
+            let after = collect_accounts(connection)?.len();
+
+            if before == 0 {
+                println!("Account backup restored ({} accounts).", after);
+            } else if added > 0 {
+                println!("Merged {} accounts from backup.", added);
+            } else {
+                println!("Local accounts already match the backup.");
+            }
+        }
+        None => {
+            println!("Account backup is missing; creating it.");
+            let accounts = collect_accounts(connection)?;
+            upload_backup_snapshot(
+                github,
+                token,
+                repository,
+                &accounts,
+                None,
+                "Create Veyron account backup",
+            )
+            .await
+            .map_err(|error| match error {
+                UploadError::Conflict => "GitHub backup conflicted while creating it.".to_string(),
+                UploadError::Other(message) => message,
+            })?;
+            println!("Account backup created.");
+        }
+    }
+
+    Ok(())
+}
+
+async fn sync_backup(
+    database: &Mutex<Connection>,
+    github: &GitHubConfig,
+    excluded_id: Option<i64>,
+    commit_message: &str,
+) -> Result<(), String> {
+    let Some((token, repository)) = github_authorized(github) else {
+        return Ok(());
+    };
+
+    for attempt in 0..5 {
+        let remote = read_github_file(github, token, repository, GITHUB_BACKUP_FILE).await?;
+        let remote_accounts = parse_backup_content(remote.content.as_deref())?;
+
+        let added = {
+            let connection = database
+                .lock()
+                .map_err(|_| "database lock failed".to_string())?;
+            merge_remote_accounts(&connection, &remote_accounts, excluded_id)?
+        };
+
+        if added > 0 {
+            println!("Merged {} account(s) from backup.", added);
+        }
+
+        let local_accounts = collect_accounts_locked(database)?;
+        let remote_has_excluded = excluded_id
+            .map(|id| remote_accounts.iter().any(|account| account.id == id))
+            .unwrap_or(false);
+
+        let mut remote_filtered: Vec<BackupAccount> = remote_accounts
+            .iter()
+            .filter(|account| Some(account.id) != excluded_id)
+            .cloned()
+            .collect();
+        let mut local_sorted = local_accounts.clone();
+        remote_filtered.sort_by_key(|account| account.id);
+        local_sorted.sort_by_key(|account| account.id);
+
+        if !remote_has_excluded && remote_filtered == local_sorted {
+            return Ok(());
+        }
+
+        match upload_backup_snapshot(
+            github,
+            token,
+            repository,
+            &local_accounts,
+            remote.sha.as_deref(),
+            commit_message,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(UploadError::Conflict) => {
+                if attempt == 4 {
+                    return Err("GitHub backup changed repeatedly while saving. Please try again.".to_string());
+                }
+                println!("Backup changed on GitHub; merging latest backup and retrying.");
+            }
+            Err(UploadError::Other(error)) => return Err(error),
+        }
+    }
+
+    Err("Could not update GitHub backup.".to_string())
+}
+
+fn parse_backup_content(content: Option<&str>) -> Result<Vec<BackupAccount>, String> {
+    match content {
+        Some(content) if !content.trim().is_empty() => {
+            let document: BackupDocument = serde_json::from_str(content)
+                .map_err(|error| format!("Could not read account backup: {}", error))?;
+            Ok(document.users)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+enum UploadError {
+    Conflict,
+    Other(String),
+}
+
+async fn upload_backup_snapshot(
+    github: &GitHubConfig,
+    token: &str,
+    repository: &str,
+    accounts: &[BackupAccount],
+    sha: Option<&str>,
+    commit_message: &str,
+) -> Result<(), UploadError> {
+    let document = BackupDocument {
+        users: accounts.to_vec(),
+    };
     let content = serde_json::to_string_pretty(&document)
-        .map_err(|error| error.to_string())?;
-    let url = format!(
-        "https://api.github.com/repos/{}/contents/{}",
-        repository, GITHUB_BACKUP_FILE
-    );
+        .map_err(|error| UploadError::Other(error.to_string()))?;
+
     let mut payload = serde_json::json!({
-        "message": "Update Veyron account backup",
+        "message": commit_message,
         "content": STANDARD.encode(content),
         "branch": GITHUB_BRANCH,
     });
@@ -729,189 +1486,253 @@ fn upload_accounts(users: Vec<BackupAccount>) -> Result<(), String> {
         payload["sha"] = serde_json::json!(sha);
     }
 
-    let body = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
-    let (status, response) = curl_github(&token, "PUT", &url, Some(&body))?;
+    let url = format!(
+        "{}/repos/{}/contents/{}",
+        github.api_base, repository, GITHUB_BACKUP_FILE
+    );
+    let body = serde_json::to_string(&payload).map_err(|error| UploadError::Other(error.to_string()))?;
+    let (status, response) = github
+        .request(token, "PUT", &url, Some(&body))
+        .await
+        .map_err(UploadError::Other)?;
 
-    if !(200..300).contains(&status) {
-        return Err(format!("GitHub returned {}: {}", status, response));
+    if (200..300).contains(&status) {
+        return Ok(());
     }
 
-    Ok(())
+    if status == 409 || status == 422 {
+        return Err(UploadError::Conflict);
+    }
+
+    Err(UploadError::Other(format!(
+        "GitHub returned {} while updating backup: {}",
+        status,
+        short_body(&response)
+    )))
 }
 
-fn read_github_document(token: &str) -> Result<(String, Option<String>), String> {
+async fn sync_public_document(
+    database: &Mutex<Connection>,
+    github: &GitHubConfig,
+) -> Result<(), String> {
+    let Some(token) = github.token() else {
+        return Err("VEYRON_GITHUB_TOKEN is not set.".to_string());
+    };
+
+    for attempt in 0..5 {
+        let accounts = collect_accounts_locked(database)?;
+        let desired = build_accounts_document(&accounts);
+        let remote = read_github_file(github, token, GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH).await?;
+
+        if remote.content.as_deref() == Some(desired.as_str()) {
+            return Ok(());
+        }
+
+        let mut payload = serde_json::json!({
+            "message": "Update Veyron account list",
+            "content": STANDARD.encode(&desired),
+            "branch": GITHUB_BRANCH,
+        });
+
+        if let Some(sha) = remote.sha.as_deref() {
+            payload["sha"] = serde_json::json!(sha);
+        }
+
+        let url = format!(
+            "{}/repos/{}/contents/{}",
+            github.api_base, GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH
+        );
+        let body = serde_json::to_string(&payload).map_err(|error| error.to_string())?;
+        let (status, response) = github.request(token, "PUT", &url, Some(&body)).await?;
+
+        if (200..300).contains(&status) {
+            println!("Updated {}/{}", GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH);
+            return Ok(());
+        }
+
+        if status == 409 || status == 422 {
+            if attempt < 4 {
+                continue;
+            }
+            return Err("GitHub account list changed repeatedly while updating.".to_string());
+        }
+
+        return Err(format!(
+            "GitHub returned {} while updating {}: {}",
+            status,
+            GITHUB_ACCOUNTS_PATH,
+            short_body(&response)
+        ));
+    }
+
+    Err("Could not update GitHub account list.".to_string())
+}
+
+async fn sync_public_document_after_change(state: &AppState) -> bool {
+    if state.github.token().is_none() {
+        return true;
+    }
+
+    match sync_public_document(&state.database, &state.github).await {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("Could not update {}: {}", GITHUB_ACCOUNTS_PATH, error);
+            schedule_document_sync_retry(state.clone());
+            false
+        }
+    }
+}
+
+fn schedule_document_sync_retry(state: AppState) {
+    // Remember that the public list needs another update even if a retry
+    // worker is already running, so no account change is skipped.
+    state.public_sync_dirty.store(true, Ordering::Release);
+    if state.public_sync_running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut delay_seconds = 2u64;
+
+        loop {
+            state.public_sync_dirty.store(false, Ordering::Release);
+
+            let result = {
+                let _guard = state.sync_lock.lock().await;
+                sync_public_document(&state.database, &state.github).await
+            };
+
+            match result {
+                Ok(()) => {
+                    delay_seconds = 2;
+                    if !state.public_sync_dirty.load(Ordering::Acquire) {
+                        state.public_sync_running.store(false, Ordering::Release);
+                        if !state.public_sync_dirty.load(Ordering::Acquire)
+                            || state.public_sync_running.swap(true, Ordering::AcqRel)
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Public account list sync retry failed: {}",
+                        error
+                    );
+                    sleep(Duration::from_secs(delay_seconds)).await;
+                    delay_seconds = (delay_seconds * 2).min(60);
+                }
+            }
+        }
+    });
+}
+
+async fn read_github_file(
+    github: &GitHubConfig,
+    token: &str,
+    repository: &str,
+    path: &str,
+) -> Result<RemoteFile, String> {
     let url = format!(
-        "https://api.github.com/repos/{}/contents/{}?ref={}",
-        GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH, GITHUB_BRANCH
+        "{}/repos/{}/contents/{}?ref={}",
+        github.api_base, repository, path, GITHUB_BRANCH
     );
-    let (status, body) = curl_github(token, "GET", &url, None)?;
+    let (status, body) = github.request(token, "GET", &url, None).await?;
 
     if status == 404 {
-        return Ok((default_accounts_document(), None));
+        return Ok(RemoteFile::default());
     }
 
     if !(200..300).contains(&status) {
-        return Err(format!("GitHub returned {}: {}", status, body));
+        return Err(format!(
+            "GitHub returned {} while reading {}: {}",
+            status,
+            path,
+            short_body(&body)
+        ));
     }
 
     let body: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("Invalid GitHub response: {}", error))?;
 
     let encoded = body
         .get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default()
-        .replace('\n', "");
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect::<String>();
 
     let decoded = STANDARD
         .decode(encoded)
-        .map_err(|error| error.to_string())?;
-    let markdown = String::from_utf8(decoded).map_err(|error| error.to_string())?;
+        .map_err(|error| format!("Invalid GitHub file content: {}", error))?;
+    let content = String::from_utf8(decoded)
+        .map_err(|error| format!("Invalid GitHub file text: {}", error))?;
+
     let sha = body
         .get("sha")
         .and_then(|value| value.as_str())
         .map(|value| value.to_string());
 
-    Ok((markdown, sha))
+    Ok(RemoteFile {
+        content: Some(content),
+        sha,
+    })
 }
 
-fn write_github_document(
-    token: &str,
-    markdown: &str,
-    sha: &Option<String>,
-    user_id: i64,
-    username: &str,
-) -> Result<(), String> {
-    let url = format!(
-        "https://api.github.com/repos/{}/contents/{}",
-        GITHUB_REPOSITORY, GITHUB_ACCOUNTS_PATH
-    );
+fn build_accounts_document(accounts: &[BackupAccount]) -> String {
+    let mut markdown = "# Veyron Accounts\n\n| User ID | Username |\n| ---: | --- |\n".to_string();
 
-    let mut payload = serde_json::json!({
-        "message": format!("Add Veyron user {} (#{})", username, user_id),
-        "content": STANDARD.encode(markdown),
-        "branch": GITHUB_BRANCH,
-    });
+    let mut newest_first = accounts.to_vec();
+    newest_first.sort_by(|left, right| right.id.cmp(&left.id));
 
-    if let Some(sha) = sha {
-        payload["sha"] = serde_json::json!(sha);
+    for account in newest_first {
+        markdown.push_str(&format!(
+            "| {} | {} |\n",
+            account.id,
+            escape_markdown_username(&account.username)
+        ));
     }
 
-    let request_body = serde_json::to_string(&payload)
-        .map_err(|error| error.to_string())?;
-    let (status, body) = curl_github(token, "PUT", &url, Some(&request_body))?;
-
-    if !(200..300).contains(&status) {
-        return Err(format!("GitHub returned {}: {}", status, body));
-    }
-
-    Ok(())
-}
-
-fn curl_github(
-    token: &str,
-    method: &str,
-    url: &str,
-    body: Option<&str>,
-) -> Result<(u16, String), String> {
-    let mut command = Command::new("curl");
-    command.args([
-        "--silent",
-        "--show-error",
-        "--location",
-        "--retry",
-        "2",
-        "--retry-delay",
-        "1",
-        "--request",
-        method,
-        "--header",
-        &format!("Authorization: Bearer {}", token),
-        "--header",
-        "Accept: application/vnd.github+json",
-        "--header",
-        "User-Agent: veyron-account-server",
-        "--header",
-        "X-GitHub-Api-Version: 2022-11-28",
-        "--write-out",
-        "\n%{http_code}",
-    ]);
-
-    if body.is_some() {
-        command.args([
-            "--header",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-        ]);
-    }
-
-    command.arg(url);
-
-    if let Some(body) = body {
-        command.stdin(Stdio::piped());
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("Could not run curl: {}", error))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(body.as_bytes())
-                .map_err(|error| error.to_string())?;
-        }
-
-        let output = child.wait_with_output().map_err(|error| error.to_string())?;
-        parse_curl_output(output)
-    } else {
-        let output = command.output().map_err(|error| format!("Could not run curl: {}", error))?;
-        parse_curl_output(output)
-    }
-}
-
-fn parse_curl_output(output: std::process::Output) -> Result<(u16, String), String> {
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if error.is_empty() {
-            "curl failed.".to_string()
-        } else {
-            error
-        });
-    }
-
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
-    let (body, status) = text.rsplit_once('\n').ok_or("Invalid GitHub response.")?;
-    let status = status
-        .trim()
-        .parse::<u16>()
-        .map_err(|_| "Invalid GitHub status code.")?;
-
-    Ok((status, body.to_string()))
-}
-
-fn default_accounts_document() -> String {
-    "# Veyron Accounts\n\n| User ID | Username |\n| ---: | --- |\n".to_string()
-}
-
-fn add_user_to_document(mut markdown: String, user_id: i64, username: &str) -> String {
-    let line = format!("| {} | {} |\n", user_id, username.replace('|', "\\|"));
-    let marker = "| ---: | --- |\n";
-
-    if let Some(index) = markdown.find(marker) {
-        let insert_at = index + marker.len();
-        if markdown[insert_at..].contains(&line) {
-            return markdown;
-        }
-        markdown.insert_str(insert_at, &line);
-        return markdown;
-    }
-
-    if !markdown.ends_with('\n') {
-        markdown.push('\n');
-    }
-    markdown.push_str(&line);
     markdown
+}
+
+fn escape_markdown_username(username: &str) -> String {
+    let mut escaped = String::new();
+
+    for character in username.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '|' => escaped.push_str("\\|"),
+            '\n' | '\r' => escaped.push(' '),
+            other => escaped.push(other),
+        }
+    }
+
+    escaped
+}
+
+fn short_body(body: &str) -> String {
+    body.chars().take(300).collect()
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+
+    let mut difference = 0u8;
+    for (left_byte, right_byte) in left.iter().zip(right.iter()) {
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
+}
+
+fn error_response(
+    status: StatusCode,
+    message: &str,
+) -> (StatusCode, Json<AccountResponse>) {
+    response(status, false, message, None, None, None, None)
 }
 
 fn response(
@@ -921,6 +1742,7 @@ fn response(
     username: Option<String>,
     email: Option<String>,
     user_id: Option<i64>,
+    session_token: Option<String>,
 ) -> (StatusCode, Json<AccountResponse>) {
     (
         status,
@@ -930,6 +1752,125 @@ fn response(
             username,
             email,
             user_id,
+            session_token,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn username_rules_are_strict() {
+        assert!(validate_username("Player_1").is_ok());
+        assert!(validate_username("ab").is_err());
+        assert!(validate_username("a".repeat(21).as_str()).is_err());
+        assert!(validate_username("victim@example.com").is_err());
+        assert!(validate_username("Bad Name").is_err());
+        assert!(validate_username("Evil\nRow").is_err());
+    }
+
+    #[test]
+    fn email_rules_reject_broken_addresses() {
+        assert!(validate_email("user@example.com").is_ok());
+        assert!(validate_email("first.last+tag@sub.example.co.uk").is_ok());
+        assert!(validate_email("a@b..com").is_err());
+        assert!(validate_email("@example.com").is_err());
+        assert!(validate_email("user@example").is_err());
+        assert!(validate_email("user@@example.com").is_err());
+        assert!(validate_email(".user@example.com").is_err());
+        assert!(validate_email("user@-example.com").is_err());
+    }
+
+    #[test]
+    fn password_rules_are_enforced() {
+        assert!(validate_password("12345678").is_ok());
+        assert!(validate_password("1234567").is_err());
+        assert!(validate_password(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn public_document_escapes_usernames_and_lists_newest_first() {
+        let accounts = vec![
+            BackupAccount {
+                id: 1,
+                username: "Old_User".to_string(),
+                email: "old@example.com".to_string(),
+                password_hash: "hash".to_string(),
+                terms_version: CURRENT_TERMS_VERSION.to_string(),
+                terms_accepted_at: 1,
+                age_confirmed: true,
+                age_confirmed_at: 1,
+            },
+            BackupAccount {
+                id: 2,
+                username: "New_User".to_string(),
+                email: "new@example.com".to_string(),
+                password_hash: "hash".to_string(),
+                terms_version: CURRENT_TERMS_VERSION.to_string(),
+                terms_accepted_at: 2,
+                age_confirmed: true,
+                age_confirmed_at: 2,
+            },
+        ];
+
+        let document = build_accounts_document(&accounts);
+        let new_position = document.find("| 2 | New_User |").expect("new user");
+        let old_position = document.find("| 1 | Old_User |").expect("old user");
+        assert!(new_position < old_position);
+        assert!(!document.contains("example.com"));
+    }
+
+    #[test]
+    fn old_backup_files_without_consent_fields_still_parse() {
+        let old_backup = r#"{
+            "users": [{
+                "id": 2,
+                "username": "Smgidk",
+                "email": "owner@example.com",
+                "password_hash": "hash",
+                "terms_version": "2026-12-08",
+                "terms_accepted_at": 100
+            }]
+        }"#;
+
+        let document: BackupDocument = serde_json::from_str(old_backup).expect("old backup");
+        assert_eq!(document.users.len(), 1);
+        assert!(!document.users[0].age_confirmed);
+        assert_eq!(document.users[0].age_confirmed_at, 0);
+    }
+
+    #[test]
+    fn schema_migration_adds_consent_columns_and_enforces_case_insensitive_uniqueness() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        prepare_database(&connection).expect("prepare database");
+
+        for (username, email) in [("First_User", "first@example.com"), ("Second_User", "second@example.com")] {
+            connection
+                .execute(
+                    "INSERT INTO accounts (username, email, password_hash) VALUES (?1, ?2, 'hash')",
+                    params![username, email],
+                )
+                .expect("insert account");
+        }
+
+        assert!(connection
+            .execute(
+                "INSERT INTO accounts (username, email, password_hash) VALUES ('first_user', 'other@example.com', 'hash')",
+                [],
+            )
+            .is_err());
+        assert!(connection
+            .execute(
+                "INSERT INTO accounts (username, email, password_hash) VALUES ('Third_User', 'FIRST@example.com', 'hash')",
+                [],
+            )
+            .is_err());
+
+        let account = find_account(&Mutex::new(connection), "FIRST@EXAMPLE.COM")
+            .expect("query")
+            .expect("account found by case-insensitive email");
+        assert_eq!(account.username, "First_User");
+    }
 }
