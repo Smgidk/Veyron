@@ -92,7 +92,7 @@
 
     <main class="card">
         <h1>Privacy Policy</h1>
-        <p class="updated">Last updated: 20 December 2026</p>
+        <p class="updated">Last updated: 1 January 2027</p>
 
         <h2>1. Who is responsible</h2>
         <p>
@@ -122,6 +122,12 @@
                 service.
             </li>
             <li>
+                <strong>Visitor counts:</strong> when the game page loads, the account server
+                counts the visit and estimates unique visitors by keeping your IP address in
+                memory for up to 12 hours. Only anonymous running totals (visitors and visits)
+                are saved. No cookie or visitor profile is created.
+            </li>
+            <li>
                 <strong>Local settings:</strong> volume settings and an optional account-server
                 address are stored in your browser's localStorage. This stays on your device and
                 is not sent to us.
@@ -134,6 +140,7 @@
             <li>to create and manage your account and let you log in (performance of a contract);</li>
             <li>to run multiplayer games and chat (performance of a contract);</li>
             <li>to protect the service, prevent abuse and fix errors (legitimate interest);</li>
+            <li>to count how many people play the game (legitimate interest);</li>
             <li>to comply with legal obligations.</li>
         </ul>
         <p>
@@ -159,7 +166,8 @@
             <li>
                 <strong>GitHub</strong> stores a private backup of the account database in the
                 repository <code>Smgidk/veyron-accounts-data</code>. This backup contains your
-                username, e-mail address, password hash and terms/age acceptance records.
+                username, e-mail address, password hash, terms/age acceptance records and the
+                anonymous visitor totals.
             </li>
             <li>
                 <strong>GitHub Pages</strong> serves the public game and the public
@@ -173,7 +181,9 @@
 
         <h2>6. How long we keep data</h2>
         <p>
-            Account data is kept until you ask us to delete your account. Server logs are kept
+            Account data is kept until you ask us to delete your account. The IP addresses kept
+            in memory to estimate unique visitors are cleared when the server restarts. Anonymous
+            visitor totals are kept as long as the game runs. Server logs are kept
             by the hosting providers according to their own retention periods. When an account
             is deleted, we remove it from the live database and the private backup, and remove
             its entry from the public <code>ACCOUNTS.md</code> list.

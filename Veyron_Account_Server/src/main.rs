@@ -46,17 +46,25 @@ const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_PASSWORD_CHARS: usize = 64;
 const MIN_USERNAME_CHARS: usize = 3;
 const MAX_USERNAME_CHARS: usize = 20;
+// A repeat page load from the same IP within this window counts as another
+// visit, but not as another visitor. This dedupe table is kept in memory only.
+const VISITOR_DEDUPE_WINDOW_SECONDS: u64 = 12 * 60 * 60;
+// Wait a little so busy moments are saved as one backup update, not one per visit.
+const STATS_BACKUP_DELAY_SECONDS: u64 = 15;
 
 #[derive(Clone)]
 struct AppState {
     database: Arc<Mutex<Connection>>,
     sync_lock: Arc<AsyncMutex<()>>,
     rate_limiter: Arc<Mutex<RateLimiter>>,
+    visit_dedupe: Arc<Mutex<VisitDedupe>>,
     github: Arc<GitHubConfig>,
     session_secret: Arc<Vec<u8>>,
     admin_token: Option<Arc<String>>,
     public_sync_running: Arc<AtomicBool>,
     public_sync_dirty: Arc<AtomicBool>,
+    stats_dirty: Arc<AtomicBool>,
+    stats_backup_running: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -157,6 +165,30 @@ struct AccountResponse {
     session_token: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct VisitResponse {
+    success: bool,
+    visitors: u64,
+    visits: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct BackupStats {
+    #[serde(default)]
+    visitors: u64,
+    #[serde(default)]
+    visits: u64,
+}
+
+impl BackupStats {
+    fn merged(self, other: BackupStats) -> BackupStats {
+        BackupStats {
+            visitors: self.visitors.max(other.visitors),
+            visits: self.visits.max(other.visits),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct BackupAccount {
     id: i64,
@@ -176,6 +208,8 @@ struct BackupAccount {
 #[derive(Debug, Serialize, Deserialize)]
 struct BackupDocument {
     users: Vec<BackupAccount>,
+    #[serde(default)]
+    stats: BackupStats,
 }
 
 #[derive(Debug, Default)]
@@ -218,6 +252,29 @@ impl RateLimiter {
             });
         }
 
+        true
+    }
+}
+
+#[derive(Default)]
+struct VisitDedupe {
+    seen: HashMap<String, Instant>,
+}
+
+impl VisitDedupe {
+    fn count_as_new_visitor(&mut self, ip: &str, now: Instant, window: Duration) -> bool {
+        if self.seen.len() > 4096 {
+            self.seen
+                .retain(|_, first_seen| now.saturating_duration_since(*first_seen) < window);
+        }
+
+        if let Some(first_seen) = self.seen.get(ip) {
+            if now.saturating_duration_since(*first_seen) < window {
+                return false;
+            }
+        }
+
+        self.seen.insert(ip.to_string(), now);
         true
     }
 }
@@ -297,11 +354,14 @@ async fn main() {
         database: Arc::new(Mutex::new(connection)),
         sync_lock: Arc::new(AsyncMutex::new(())),
         rate_limiter: Arc::new(Mutex::new(RateLimiter::default())),
+        visit_dedupe: Arc::new(Mutex::new(VisitDedupe::default())),
         github: Arc::clone(&github),
         session_secret: Arc::new(session_secret),
         admin_token,
         public_sync_running: Arc::new(AtomicBool::new(false)),
         public_sync_dirty: Arc::new(AtomicBool::new(false)),
+        stats_dirty: Arc::new(AtomicBool::new(false)),
+        stats_backup_running: Arc::new(AtomicBool::new(false)),
     };
 
     {
@@ -332,6 +392,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/register", post(register))
         .route("/login", post(login))
+        .route("/visit", post(visit))
         .route("/admin/delete-account", post(delete_account))
         .layer(cors)
         .with_state(state.clone());
@@ -360,6 +421,7 @@ async fn main() {
     println!("  GET  /health");
     println!("  POST /register");
     println!("  POST /login");
+    println!("  POST /visit");
     if state.admin_token.is_some() {
         println!("  POST /admin/delete-account");
     }
@@ -487,6 +549,14 @@ fn prepare_database(connection: &Connection) -> Result<(), String> {
                 age_confirmed INTEGER NOT NULL DEFAULT 0,
                 age_confirmed_at INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS site_stats (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                visitors INTEGER NOT NULL DEFAULT 0,
+                visits INTEGER NOT NULL DEFAULT 0
+            );
+
+            INSERT OR IGNORE INTO site_stats (id, visitors, visits) VALUES (1, 0, 0);
             ",
         )
         .map_err(|error| error.to_string())?;
@@ -568,6 +638,71 @@ fn add_column_if_missing(
 
 async fn health() -> &'static str {
     "ok"
+}
+
+async fn visit(
+    State(state): State<AppState>,
+    ConnectInfo(socket_address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<VisitResponse>) {
+    let ip = client_ip(&headers, socket_address);
+    let allowed = allow_request(
+        &state,
+        &[
+            (format!("visit:ip:{}", ip), 30, 600),
+            ("visit:global".to_string(), 300, 60),
+        ],
+    );
+    if !allowed {
+        return visit_response(StatusCode::TOO_MANY_REQUESTS, false, BackupStats::default());
+    }
+
+    let now = Instant::now();
+    let window = Duration::from_secs(VISITOR_DEDUPE_WINDOW_SECONDS);
+    let count_as_new_visitor = match state.visit_dedupe.lock() {
+        Ok(mut dedupe) => dedupe.count_as_new_visitor(&ip, now, window),
+        Err(poisoned) => poisoned
+            .into_inner()
+            .count_as_new_visitor(&ip, now, window),
+    };
+
+    let recorded = {
+        let connection = match state.database.lock() {
+            Ok(connection) => connection,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        record_visit(&connection, count_as_new_visitor)
+    };
+
+    match recorded {
+        Ok(stats) => {
+            schedule_stats_backup(state.clone());
+            visit_response(StatusCode::OK, true, stats)
+        }
+        Err(error) => {
+            eprintln!("Could not record visit: {}", error);
+            visit_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                BackupStats::default(),
+            )
+        }
+    }
+}
+
+fn visit_response(
+    status: StatusCode,
+    success: bool,
+    stats: BackupStats,
+) -> (StatusCode, Json<VisitResponse>) {
+    (
+        status,
+        Json(VisitResponse {
+            success,
+            visitors: stats.visitors,
+            visits: stats.visits,
+        }),
+    )
 }
 
 fn client_ip(headers: &HeaderMap, socket_address: SocketAddr) -> String {
@@ -1149,6 +1284,51 @@ fn collect_accounts_locked(database: &Mutex<Connection>) -> Result<Vec<BackupAcc
     collect_accounts(&connection)
 }
 
+fn read_site_stats(connection: &Connection) -> Result<BackupStats, String> {
+    connection
+        .query_row(
+            "SELECT visitors, visits FROM site_stats WHERE id = 1",
+            [],
+            |row| {
+                let visitors: i64 = row.get(0)?;
+                let visits: i64 = row.get(1)?;
+                Ok(BackupStats {
+                    visitors: visitors.max(0) as u64,
+                    visits: visits.max(0) as u64,
+                })
+            },
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn record_visit(connection: &Connection, count_as_new_visitor: bool) -> Result<BackupStats, String> {
+    let sql = if count_as_new_visitor {
+        "UPDATE site_stats SET visitors = visitors + 1, visits = visits + 1 WHERE id = 1"
+    } else {
+        "UPDATE site_stats SET visits = visits + 1 WHERE id = 1"
+    };
+
+    connection
+        .execute(sql, [])
+        .map_err(|error| error.to_string())?;
+    read_site_stats(connection)
+}
+
+fn merge_remote_stats(connection: &Connection, remote: &BackupStats) -> Result<BackupStats, String> {
+    let local = read_site_stats(connection)?;
+    let merged = local.merged(*remote);
+    connection
+        .execute(
+            "UPDATE site_stats SET visitors = ?1, visits = ?2 WHERE id = 1",
+            params![
+                i64::try_from(merged.visitors).unwrap_or(i64::MAX),
+                i64::try_from(merged.visits).unwrap_or(i64::MAX)
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(merged)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_new_account(
     database: &Mutex<Connection>,
@@ -1346,10 +1526,14 @@ async fn restore_accounts_backup(
 
             let before = collect_accounts(connection)?.len();
             let added = merge_remote_accounts(connection, &document.users, None)?;
+            let stats = merge_remote_stats(connection, &document.stats)?;
             let after = collect_accounts(connection)?.len();
 
             if before == 0 {
-                println!("Account backup restored ({} accounts).", after);
+                println!(
+                    "Account backup restored ({} accounts, {} visitors, {} visits).",
+                    after, stats.visitors, stats.visits
+                );
             } else if added > 0 {
                 println!("Merged {} accounts from backup.", added);
             } else {
@@ -1359,11 +1543,13 @@ async fn restore_accounts_backup(
         None => {
             println!("Account backup is missing; creating it.");
             let accounts = collect_accounts(connection)?;
+            let stats = read_site_stats(connection)?;
             upload_backup_snapshot(
                 github,
                 token,
                 repository,
                 &accounts,
+                &stats,
                 None,
                 "Create Veyron account backup",
             )
@@ -1391,13 +1577,17 @@ async fn sync_backup(
 
     for attempt in 0..5 {
         let remote = read_github_file(github, token, repository, GITHUB_BACKUP_FILE).await?;
-        let remote_accounts = parse_backup_content(remote.content.as_deref())?;
+        let remote_document = parse_backup_content(remote.content.as_deref())?;
+        let remote_accounts = remote_document.users;
+        let remote_stats = remote_document.stats;
 
-        let added = {
+        let (added, merged_stats) = {
             let connection = database
                 .lock()
                 .map_err(|_| "database lock failed".to_string())?;
-            merge_remote_accounts(&connection, &remote_accounts, excluded_id)?
+            let added = merge_remote_accounts(&connection, &remote_accounts, excluded_id)?;
+            let merged_stats = merge_remote_stats(&connection, &remote_stats)?;
+            (added, merged_stats)
         };
 
         if added > 0 {
@@ -1405,6 +1595,7 @@ async fn sync_backup(
         }
 
         let local_accounts = collect_accounts_locked(database)?;
+        let local_stats = merged_stats;
         let remote_has_excluded = excluded_id
             .map(|id| remote_accounts.iter().any(|account| account.id == id))
             .unwrap_or(false);
@@ -1418,7 +1609,7 @@ async fn sync_backup(
         remote_filtered.sort_by_key(|account| account.id);
         local_sorted.sort_by_key(|account| account.id);
 
-        if !remote_has_excluded && remote_filtered == local_sorted {
+        if !remote_has_excluded && remote_filtered == local_sorted && remote_stats == local_stats {
             return Ok(());
         }
 
@@ -1427,6 +1618,7 @@ async fn sync_backup(
             token,
             repository,
             &local_accounts,
+            &local_stats,
             remote.sha.as_deref(),
             commit_message,
         )
@@ -1446,14 +1638,74 @@ async fn sync_backup(
     Err("Could not update GitHub backup.".to_string())
 }
 
-fn parse_backup_content(content: Option<&str>) -> Result<Vec<BackupAccount>, String> {
-    match content {
-        Some(content) if !content.trim().is_empty() => {
-            let document: BackupDocument = serde_json::from_str(content)
-                .map_err(|error| format!("Could not read account backup: {}", error))?;
-            Ok(document.users)
+fn schedule_stats_backup(state: AppState) {
+    state.stats_dirty.store(true, Ordering::Release);
+    if !state.github.backup_enabled() {
+        return;
+    }
+    if state.stats_backup_running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    tokio::spawn(async move {
+        let mut delay_seconds = STATS_BACKUP_DELAY_SECONDS;
+
+        loop {
+            sleep(Duration::from_secs(delay_seconds)).await;
+
+            // Clear the dirty flag before uploading so visits that happen during
+            // the upload schedule another save instead of getting lost.
+            if !state.stats_dirty.swap(false, Ordering::AcqRel) {
+                state.stats_backup_running.store(false, Ordering::Release);
+                if !state.stats_dirty.load(Ordering::Acquire)
+                    || state.stats_backup_running.swap(true, Ordering::AcqRel)
+                {
+                    return;
+                }
+                continue;
+            }
+
+            let result = {
+                let _guard = state.sync_lock.lock().await;
+                sync_backup(
+                    &state.database,
+                    &state.github,
+                    None,
+                    "Update Veyron visitor stats",
+                )
+                .await
+            };
+
+            match result {
+                Ok(()) => {
+                    delay_seconds = STATS_BACKUP_DELAY_SECONDS;
+                    if !state.stats_dirty.load(Ordering::Acquire) {
+                        state.stats_backup_running.store(false, Ordering::Release);
+                        if !state.stats_dirty.load(Ordering::Acquire)
+                            || state.stats_backup_running.swap(true, Ordering::AcqRel)
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("Visitor stats backup failed: {}", error);
+                    state.stats_dirty.store(true, Ordering::Release);
+                    delay_seconds = (delay_seconds * 2).min(300);
+                }
+            }
         }
-        _ => Ok(Vec::new()),
+    });
+}
+
+fn parse_backup_content(content: Option<&str>) -> Result<BackupDocument, String> {
+    match content {
+        Some(content) if !content.trim().is_empty() => serde_json::from_str(content)
+            .map_err(|error| format!("Could not read account backup: {}", error)),
+        _ => Ok(BackupDocument {
+            users: Vec::new(),
+            stats: BackupStats::default(),
+        }),
     }
 }
 
@@ -1467,11 +1719,13 @@ async fn upload_backup_snapshot(
     token: &str,
     repository: &str,
     accounts: &[BackupAccount],
+    stats: &BackupStats,
     sha: Option<&str>,
     commit_message: &str,
 ) -> Result<(), UploadError> {
     let document = BackupDocument {
         users: accounts.to_vec(),
+        stats: *stats,
     };
     let content = serde_json::to_string_pretty(&document)
         .map_err(|error| UploadError::Other(error.to_string()))?;
@@ -1839,6 +2093,121 @@ mod tests {
         assert_eq!(document.users.len(), 1);
         assert!(!document.users[0].age_confirmed);
         assert_eq!(document.users[0].age_confirmed_at, 0);
+        assert_eq!(document.stats, BackupStats::default());
+    }
+
+    #[test]
+    fn visitor_stats_count_visitors_and_visits_separately() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        prepare_database(&connection).expect("prepare database");
+
+        assert_eq!(
+            read_site_stats(&connection).expect("initial stats"),
+            BackupStats {
+                visitors: 0,
+                visits: 0,
+            }
+        );
+
+        assert_eq!(
+            record_visit(&connection, true).expect("first visit"),
+            BackupStats {
+                visitors: 1,
+                visits: 1,
+            }
+        );
+        assert_eq!(
+            record_visit(&connection, false).expect("repeat visit"),
+            BackupStats {
+                visitors: 1,
+                visits: 2,
+            }
+        );
+        assert_eq!(
+            record_visit(&connection, true).expect("second visitor"),
+            BackupStats {
+                visitors: 2,
+                visits: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn visitor_dedupe_window_is_per_ip() {
+        let mut dedupe = VisitDedupe::default();
+        let now = Instant::now();
+        let window = Duration::from_secs(3600);
+
+        assert!(dedupe.count_as_new_visitor("203.0.113.10", now, window));
+        assert!(!dedupe.count_as_new_visitor(
+            "203.0.113.10",
+            now + Duration::from_secs(60),
+            window
+        ));
+        assert!(dedupe.count_as_new_visitor("203.0.113.11", now, window));
+        assert!(dedupe.count_as_new_visitor(
+            "203.0.113.10",
+            now + window,
+            window
+        ));
+    }
+
+    #[test]
+    fn stats_backup_merges_without_lowering_counts() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        prepare_database(&connection).expect("prepare database");
+        record_visit(&connection, true).expect("record visit");
+
+        let raised = merge_remote_stats(
+            &connection,
+            &BackupStats {
+                visitors: 10,
+                visits: 25,
+            },
+        )
+        .expect("merge higher stats");
+        assert_eq!(
+            raised,
+            BackupStats {
+                visitors: 10,
+                visits: 25,
+            }
+        );
+
+        let kept = merge_remote_stats(
+            &connection,
+            &BackupStats {
+                visitors: 3,
+                visits: 4,
+            },
+        )
+        .expect("merge lower stats");
+        assert_eq!(
+            kept,
+            BackupStats {
+                visitors: 10,
+                visits: 25,
+            }
+        );
+        assert_eq!(read_site_stats(&connection).expect("stored stats"), kept);
+    }
+
+    #[test]
+    fn backup_document_round_trips_visitor_stats() {
+        let document = BackupDocument {
+            users: Vec::new(),
+            stats: BackupStats {
+                visitors: 7,
+                visits: 42,
+            },
+        };
+        let json = serde_json::to_string(&document).expect("serialize backup");
+        let parsed = parse_backup_content(Some(&json)).expect("parse backup");
+        assert_eq!(parsed.stats, document.stats);
+        assert_eq!(
+            parse_backup_content(None).expect("empty backup").stats,
+            BackupStats::default()
+        );
     }
 
     #[test]

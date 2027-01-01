@@ -11,6 +11,7 @@ deletion for Veyron.
 - User ID
 - The terms version accepted, and when it was accepted
 - When the player confirmed they are at least 16 years old
+- Anonymous visitor totals (number of visitors and total visits; no visitor profiles)
 
 Accepted passwords are 8–64 characters; usernames are 3–20 letters, numbers,
 or underscores. Emails must be valid addresses up to 254 characters.
@@ -77,6 +78,11 @@ After changing it, reload the page.
   On success returns `session_token`, `user_id`, `username`, and `email`.
 - `POST /login` with `username` (username or email address) and `password`.
   On success returns a fresh `session_token` valid for 24 hours.
+- `POST /visit` counts a game page load and returns
+  `{"success": true, "visitors": N, "visits": M}`. Repeat page loads from the
+  same IP within 12 hours still add to `visits` but not to `visitors`; that
+  in-memory dedupe resets when the server restarts, so `visitors` is
+  approximate. Both counters are saved in the private account backup.
 - `POST /admin/delete-account` with `Authorization: Bearer <VEYRON_ADMIN_TOKEN>`
   and JSON body `{"identifier": "<username or email>"}`. Deletion removes the
   account from the live database, the private backup, and the public
@@ -107,6 +113,9 @@ after 24 hours.
 - On startup the server restores/merges the private backup into the local
   database. In `PORT` mode it refuses to start if the backup cannot be read or
   written, to avoid overwriting the only copy with an empty database.
+- Visitor counters are written to the same private backup shortly after new
+  visits, so they survive Render restarts without creating one GitHub commit
+  per page load.
 
 ## Deploy on Render
 
