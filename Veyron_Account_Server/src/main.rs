@@ -1,7 +1,7 @@
 mod session;
 
 use axum::{
-    extract::{ConnectInfo, State},
+    extract::{ConnectInfo, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     routing::{get, post},
     Json, Router,
@@ -51,6 +51,8 @@ const MAX_USERNAME_CHARS: usize = 20;
 const VISITOR_DEDUPE_WINDOW_SECONDS: u64 = 12 * 60 * 60;
 // Wait a little so busy moments are saved as one backup update, not one per visit.
 const STATS_BACKUP_DELAY_SECONDS: u64 = 15;
+// Keep the public user search dropdown small and cheap to query.
+const USER_SEARCH_RESULT_LIMIT: usize = 8;
 
 #[derive(Clone)]
 struct AppState {
@@ -170,6 +172,32 @@ struct VisitResponse {
     success: bool,
     visitors: u64,
     visits: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct UserSearchQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct PublicUser {
+    id: i64,
+    username: String,
+}
+
+#[derive(Debug, Serialize)]
+struct UserSearchResponse {
+    success: bool,
+    users: Vec<PublicUser>,
+}
+
+fn search_response(
+    status: StatusCode,
+    success: bool,
+    users: Vec<PublicUser>,
+) -> (StatusCode, Json<UserSearchResponse>) {
+    (status, Json(UserSearchResponse { success, users }))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +421,7 @@ async fn main() {
         .route("/register", post(register))
         .route("/login", post(login))
         .route("/visit", post(visit))
+        .route("/users/search", get(search_users))
         .route("/admin/delete-account", post(delete_account))
         .layer(cors)
         .with_state(state.clone());
@@ -422,6 +451,7 @@ async fn main() {
     println!("  POST /register");
     println!("  POST /login");
     println!("  POST /visit");
+    println!("  GET  /users/search?q=...");
     if state.admin_token.is_some() {
         println!("  POST /admin/delete-account");
     }
@@ -703,6 +733,46 @@ fn visit_response(
             visits: stats.visits,
         }),
     )
+}
+
+async fn search_users(
+    State(state): State<AppState>,
+    ConnectInfo(socket_address): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<UserSearchQuery>,
+) -> (StatusCode, Json<UserSearchResponse>) {
+    let ip = client_ip(&headers, socket_address);
+    let allowed = allow_request(
+        &state,
+        &[
+            (format!("search:ip:{}", ip), 120, 600),
+            ("search:global".to_string(), 600, 60),
+        ],
+    );
+    if !allowed {
+        return search_response(StatusCode::TOO_MANY_REQUESTS, false, Vec::new());
+    }
+
+    let query = query.q.trim();
+    if query.is_empty() || query.chars().count() > MAX_USERNAME_CHARS {
+        return search_response(StatusCode::OK, true, Vec::new());
+    }
+
+    let result = {
+        let connection = match state.database.lock() {
+            Ok(connection) => connection,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        search_accounts(&connection, query, USER_SEARCH_RESULT_LIMIT)
+    };
+
+    match result {
+        Ok(users) => search_response(StatusCode::OK, true, users),
+        Err(error) => {
+            eprintln!("Could not search accounts: {}", error);
+            search_response(StatusCode::INTERNAL_SERVER_ERROR, false, Vec::new())
+        }
+    }
 }
 
 fn client_ip(headers: &HeaderMap, socket_address: SocketAddr) -> String {
@@ -1434,6 +1504,57 @@ fn find_account(database: &Mutex<Connection>, identifier: &str) -> Result<Option
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn escape_like_pattern(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+
+    for character in text.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+
+    escaped
+}
+
+fn search_accounts(
+    connection: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<PublicUser>, String> {
+    let escaped = escape_like_pattern(query);
+    let prefix_pattern = format!("{}%", escaped);
+    let contains_pattern = format!("%{}%", escaped);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+
+    let mut statement = connection
+        .prepare(
+            "SELECT id, username
+             FROM accounts
+             WHERE username LIKE ?1 ESCAPE '\\'
+             ORDER BY CASE WHEN username LIKE ?2 ESCAPE '\\' THEN 0 ELSE 1 END,
+                      username COLLATE NOCASE
+             LIMIT ?3",
+        )
+        .map_err(|error| error.to_string())?;
+
+    let rows = statement
+        .query_map(params![contains_pattern, prefix_pattern, limit], |row| {
+            Ok(PublicUser {
+                id: row.get(0)?,
+                username: row.get(1)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+
+    let mut users = Vec::new();
+    for row in rows {
+        users.push(row.map_err(|error| error.to_string())?);
+    }
+
+    Ok(users)
 }
 
 fn merge_remote_accounts(
@@ -2208,6 +2329,74 @@ mod tests {
             parse_backup_content(None).expect("empty backup").stats,
             BackupStats::default()
         );
+    }
+
+    #[test]
+    fn user_search_matches_prefixes_first_and_never_exposes_email() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        prepare_database(&connection).expect("prepare database");
+
+        for (username, email) in [
+            ("Frogo23", "frogo@example.com"),
+            ("Frogo_Fan", "fan@example.com"),
+            ("BigFrogo", "big@example.com"),
+            ("Other", "frogo-secret@example.com"),
+            ("Smgidk", "owner@example.com"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO accounts (username, email, password_hash) VALUES (?1, ?2, 'hash')",
+                    params![username, email],
+                )
+                .expect("insert account");
+        }
+
+        let results = search_accounts(&connection, "frogo", 8).expect("search");
+        let usernames: Vec<&str> = results
+            .iter()
+            .map(|user| user.username.as_str())
+            .collect();
+        assert_eq!(usernames, vec!["Frogo23", "Frogo_Fan", "BigFrogo"]);
+        assert_eq!(results[0].id, 1);
+        assert!(!serde_json::to_string(&results)
+            .expect("serialize search results")
+            .contains("example.com"));
+        assert!(search_accounts(&connection, "secret", 8)
+            .expect("search should not match emails")
+            .is_empty());
+    }
+
+    #[test]
+    fn user_search_treats_wildcards_literally_and_limits_results() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        prepare_database(&connection).expect("prepare database");
+
+        for index in 0..10 {
+            let username = format!("Player_{:02}", index);
+            connection
+                .execute(
+                    "INSERT INTO accounts (username, email, password_hash) VALUES (?1, ?2, 'hash')",
+                    params![username, format!("player{}@example.com", index)],
+                )
+                .expect("insert account");
+        }
+
+        let underscore = search_accounts(&connection, "_", 8).expect("underscore search");
+        assert_eq!(underscore.len(), 8);
+        assert!(underscore
+            .iter()
+            .all(|user| user.username.starts_with("Player_")));
+        assert!(search_accounts(&connection, "%", 8)
+            .expect("percent search")
+            .is_empty());
+        let substring = search_accounts(&connection, "er_0", 8).expect("substring search");
+        assert!(!substring.is_empty());
+        assert!(substring
+            .iter()
+            .all(|user| user.username.contains("er_0")));
+        assert!(search_accounts(&connection, "frogo", 8)
+            .expect("no match")
+            .is_empty());
     }
 
     #[test]

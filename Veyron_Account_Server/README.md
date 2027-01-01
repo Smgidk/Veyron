@@ -1,7 +1,7 @@
 # Veyron Account Server
 
-This small server handles registration, login, account sessions, and account
-deletion for Veyron.
+This small server handles registration, login, account sessions, account
+deletion, and public username search for Veyron.
 
 ## What it stores
 
@@ -83,6 +83,12 @@ After changing it, reload the page.
   same IP within 12 hours still add to `visits` but not to `visitors`; that
   in-memory dedupe resets when the server restarts, so `visitors` is
   approximate. Both counters are saved in the private account backup.
+- `GET /users/search?q=<text>` returns up to 8 matching players as
+  `{"success": true, "users": [{"id": 2, "username": "Frogo23"}]}`. Matching
+  is case-insensitive on username only (prefix matches first, then other
+  contains matches) and never searches or returns emails. Queries longer than
+  20 characters or empty queries return an empty list. Rate limited to 120
+  requests per 10 minutes per IP and 600 per minute globally.
 - `POST /admin/delete-account` with `Authorization: Bearer <VEYRON_ADMIN_TOKEN>`
   and JSON body `{"identifier": "<username or email>"}`. Deletion removes the
   account from the live database, the private backup, and the public
